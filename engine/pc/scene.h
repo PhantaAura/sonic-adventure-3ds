@@ -195,12 +195,15 @@ public:
         entries = static_cast<uint32_t>(residents_.size());
         bytes = static_cast<uint32_t>(b);
     }
-    void resident_counts(uint64_t &draws, uint64_t &uploaded, uint64_t &refused)
+    void resident_counts(uint64_t &draws, uint64_t &uploaded, uint64_t &refused,
+                         uint64_t &span)
     {
         draws = resident_draws_;
         uploaded = resident_uploaded_;
         refused = resident_refused_;
+        span = resident_span_most_;
         resident_draws_ = resident_uploaded_ = resident_refused_ = 0;
+        resident_span_most_ = 0;
     }
 #endif
 
@@ -275,6 +278,9 @@ private:
      * may pass over it */
     uint64_t resident_used_from_ = UINT64_MAX;
     uint64_t resident_last_from_ = UINT64_MAX;
+    /* the most of the ring a picture's draws spanned, from the oldest entry
+     * it drew to the ring's head, since resident_counts last read it */
+    uint64_t resident_span_most_ = 0;
     std::vector<Vertex> bake_vertices_;
     std::vector<uint32_t> bake_points_; /* each baked corner's point */
     std::vector<LitCorner> bake_lit_;

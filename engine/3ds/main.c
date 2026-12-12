@@ -44,6 +44,7 @@
 
 const char *native_disc = DISC_ROOT;
 int native_target_stage = -1, native_target_act;
+int native_target_character = -1;
 int sa3ds_profile, sa3ds_task_profile;
 struct sa_engine *native_engine;
 unsigned long native_vsyncs;
@@ -218,8 +219,8 @@ void native_vsync(void)
                        (unsigned long)sa3ds_scene_peaks[4]);
             memset(sa3ds_scene_peaks, 0, sizeof sa3ds_scene_peaks);
             sa1_names_report();
-            extern void sa3ds_resident_counts(uint64_t out[3]);
-            uint64_t resident[3];
+            extern void sa3ds_resident_counts(uint64_t out[4]);
+            uint64_t resident[4];
 
             sa3ds_resident_counts(resident);
             {
@@ -231,9 +232,9 @@ void native_vsync(void)
                            (unsigned long)sizes[0], (unsigned long)sizes[1]);
             }
             native_log("sa3ds: resident draws %.1f a vsync, %llu corners uploaded, %llu draws "
-                       "placed as the area couldn't take them",
+                       "placed as the area couldn't take them, a picture's span at most %llu",
                        resident[0] / 600.0, (unsigned long long)resident[1],
-                       (unsigned long long)resident[2]);
+                       (unsigned long long)resident[2], (unsigned long long)resident[3]);
             extern uint32_t sa3ds_arena_most;
             native_log("sa3ds: a picture's arena held at most %lu bytes of %lu",
                        (unsigned long)sa3ds_arena_most, (unsigned long)SA_3DS_ARENA);
@@ -532,6 +533,10 @@ static void read_settings(void)
             native_target_stage = n;
         } else if (sscanf(line, "act %d", &n) == 1) {
             native_target_act = n;
+        } else if (sscanf(line, "character %d", &n) == 1) {
+            /* the stage jump's character: 0 Sonic, 2 Tails, 3 Knuckles,
+             * 5 Amy, 6 Gamma, 7 Big */
+            native_target_character = n;
         } else if (sscanf(line, "shots %d", &n) == 1 && n > 0) {
             int from = 0;
 

@@ -525,6 +525,9 @@ void Scene::begin(const sa_picture &picture)
     /* the GPU may still read the last picture's entries until the backend
      * waits for it, after this picture's uploads: they stay as the open
      * picture's do */
+    if (resident_used_from_ != UINT64_MAX) {
+        resident_span_most_ = std::max(resident_span_most_, resident_at_ - resident_used_from_);
+    }
     resident_last_from_ = resident_used_from_;
     resident_used_from_ = UINT64_MAX;
     /* forget entries the ring has passed over, now and then */
@@ -789,15 +792,19 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
     const uint32_t size = resident_host_->size;
     auto found = residents_.find(id);
     ResidentEntry *entry = nullptr;
-    /* an entry past half the ring's age goes again at its head, where it can:
-     * one drawn every picture would otherwise hold the ring's tail, and once
-     * the ring came round to it, no draw could upload again. where the
-     * upload can't go, the old one still serves */
+    /* an entry past three quarters of the ring's age goes again at its
+     * head, where it can: one drawn every picture would otherwise hold the
+     * ring's tail, and once the ring came round to it, no draw could upload
+     * again. where the upload can't go, the old one still serves. each
+     * upload moves the head and ages the rest, so where the pictures' entries
+     * together pass this age, they go up again without end: at half the
+     * ring, Twinkle Park's 36000 corners of a picture did. the quarter left
+     * keeps room for an upload past the entries two pictures draw */
     ResidentEntry *aged = nullptr;
 
     if (found != residents_.end() && memcmp(&found->second.key, &key, sizeof key) == 0 &&
         resident_at_ <= found->second.at + size) {
-        if (resident_at_ <= found->second.at + size / 2) {
+        if (resident_at_ <= found->second.at + size - size / 4) {
             entry = &found->second;
         } else {
             aged = &found->second;

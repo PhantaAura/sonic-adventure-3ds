@@ -1515,7 +1515,27 @@ sa_result sa::backend_create(sa_engine &engine)
         /* in VRAM where it has room: the GPU reads a vertex buffer there as
          * well, and the textures, which an Old 3DS's linear memory runs short
          * of (Mystic Ruins), keep its 1.8 MB. the CPU writes VRAM uncached */
-        b->lit = static_cast<pc::LitCorner *>(vramAlloc(resident_corners * sizeof(pc::LitCorner)));
+        /* an Old 3DS's VRAM takes a larger ring where it has the room,
+         * which its frame's single-size targets leave: a picture of Twinkle
+         * Park's spans some 36000 corners, past half of 65536, and each
+         * entry past half the ring's age went up again each picture */
+        b->lit = nullptr;
+        if (!sa3ds_has_core2) {
+            /* VRAM's banks take an allocation within one, and the targets
+             * leave neither whole: the largest ring up to twice the size
+             * that one holds, in steps of 4096 corners */
+            for (uint32_t corners = 2 * resident_corners; corners > resident_corners;
+                 corners -= 4096) {
+                b->lit = static_cast<pc::LitCorner *>(vramAlloc(corners * sizeof(pc::LitCorner)));
+                if (b->lit != nullptr) {
+                    resident_corners = corners;
+                    break;
+                }
+            }
+        }
+        if (b->lit == nullptr) {
+            b->lit = static_cast<pc::LitCorner *>(vramAlloc(resident_corners * sizeof(pc::LitCorner)));
+        }
         lit_in_vram = b->lit != nullptr;
         if (!lit_in_vram) {
             b->lit = static_cast<pc::LitCorner *>(linearAlloc(resident_corners * sizeof(pc::LitCorner)));
@@ -1543,9 +1563,9 @@ sa_result sa::backend_create(sa_engine &engine)
         b->resident.size = resident_corners;
         b->resident.upload = resident_upload;
         b->scene.resident(&b->resident);
-        fprintf(stderr, "engine: %lu resident corners in %s, %lu a frame\n",
+        fprintf(stderr, "engine: %lu resident corners in %s, %lu a frame, %lu bytes of VRAM left\n",
                 (unsigned long)resident_corners, lit_in_vram ? "VRAM" : "linear memory",
-                (unsigned long)most_corners);
+                (unsigned long)most_corners, (unsigned long)vramSpaceFree());
     }
     BufInfo_Init(&b->buffers);
     BufInfo_Add(&b->buffers, b->corners, sizeof(Corner), 3, 0x210);
@@ -1813,7 +1833,7 @@ void sa3ds_batch_counts(uint64_t out[5])
 extern "C" uint32_t sa3ds_arena_most;
 uint32_t sa3ds_arena_most;
 uint64_t reuse_worked, reuse_reused;
-uint64_t resident_drawn, resident_uploaded, resident_refused;
+uint64_t resident_drawn, resident_uploaded, resident_refused, resident_span;
 
 /* only screenshot diagnostics call this: never wait for a drawing thread,
  * or read its scene while it is still building a picture */
@@ -1871,12 +1891,13 @@ extern "C" void sa3ds_resident_sizes(sa_engine *engine, uint32_t out[2])
     }
 }
 
-extern "C" void sa3ds_resident_counts(uint64_t out[3])
+extern "C" void sa3ds_resident_counts(uint64_t out[4])
 {
     out[0] = resident_drawn;
     out[1] = resident_uploaded;
     out[2] = resident_refused;
-    resident_drawn = resident_uploaded = resident_refused = 0;
+    out[3] = resident_span;
+    resident_drawn = resident_uploaded = resident_refused = resident_span = 0;
 }
 
 void sa3ds_reuse(uint64_t *worked, uint64_t *reused)
@@ -2581,9 +2602,10 @@ sa_result sa_present_end(sa_engine *engine)
 
         b.scene.reuse_counts(worked, reused);
         {
-            uint64_t draws, uploaded, refused;
+            uint64_t draws, uploaded, refused, span;
 
-            b.scene.resident_counts(draws, uploaded, refused);
+            b.scene.resident_counts(draws, uploaded, refused, span);
+            resident_span = std::max(resident_span, span);
             resident_drawn += draws;
             resident_uploaded += uploaded;
             resident_refused += refused;
