@@ -45,6 +45,9 @@ extern unsigned long native_vsyncs;
 /* the stage and act the run begins after the opening. the stage is -1 for
  * the menus */
 extern int native_target_stage, native_target_act;
+/* the character the stage jump plays as, a set_character number, or -1 to
+ * keep the game's */
+extern int native_target_character;
 
 /* sa1_main is src/main.c's main, renamed by native.mk. native_run_main runs
  * it on size bytes of stack at stack until it returns */

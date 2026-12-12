@@ -619,6 +619,9 @@ static void movie_run(int list, int current)
 int sa3ds_skip_movies;
 #endif
 
+/* src/stage/stage.c's: the character the next stage plays as */
+void set_character(Sint16 character);
+
 int movie_entry(int list)
 {
     KMVERTEXCONTEXT context = *_nj_current_ctx_;
@@ -631,6 +634,9 @@ int movie_entry(int list)
 
     if (list == LIST_OPENING && native_target_stage >= 0 &&
         native_hook_opening()) {
+        if (native_target_character >= 0) {
+            set_character((Sint16)native_target_character);
+        }
         stage_set_stage_act((uint8_t)native_target_stage,
                             (uint8_t)native_target_act);
         return 0;

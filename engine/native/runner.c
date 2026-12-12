@@ -68,6 +68,7 @@ static const unsigned long devices[][2] = {
 
 const char *native_disc;
 int native_target_stage = -1, native_target_act;
+int native_target_character = -1;
 struct sa_engine *native_engine;
 /* the disc the settings name */
 static const char *settings_disc;
