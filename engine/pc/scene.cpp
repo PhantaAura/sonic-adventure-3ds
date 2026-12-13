@@ -51,6 +51,19 @@ uint32_t rgba(uint32_t argb)
 
 /* Ordinary palette meshsets gather prepared colors and stored UVs. A
  * translucent material replaces only the base alpha before sorting. */
+/* how a meshset's corners take their colors outside the plain palette's
+ * path (Scene::placed) */
+enum CornerColor {
+    CORNER_LIT,
+    CORNER_DIFFUSE,
+    CORNER_SCALED,
+    CORNER_CONSTANT,
+    CORNER_ALPHA_WHITE,
+    CORNER_ALPHA,
+    CORNER_WHITE,
+    CORNER_PLAIN
+};
+
 template<bool Blended>
 void palette_triangle(Vertex *tri, const uint16_t *corners, const float *uv,
                       const float *world, const uint32_t *base,
@@ -292,6 +305,27 @@ void Scene::open(uint32_t blend)
 
 /* words into a 64-bit hash, 4 bytes at a time; bytes past the last whole
  * word go in alone */
+/* lrintf(x) for an x well within an int32_t's reach. where the FPSCR rounds
+ * to nearest, the VFP's own conversion by it gives the same, where newlib's
+ * lrintf took a call and its unpacking for each of a resident upload's
+ * normals */
+static int32_t nearest_int(float x, bool nearest)
+{
+#if defined(SA_3DS) && defined(__arm__)
+    if (nearest) {
+        float integral;
+        int32_t cell;
+
+        __asm__ volatile("vcvtr.s32.f32 %0, %1" : "=t"(integral) : "t"(x));
+        memcpy(&cell, &integral, sizeof cell);
+        return cell;
+    }
+#else
+    (void)nearest;
+#endif
+    return static_cast<int32_t>(lrintf(x));
+}
+
 /* x's cell on a grid of steps a unit; one that is no number, or past the
  * grid's reach, its bits */
 static int32_t on_grid(float x, float steps, bool nearest)
@@ -783,7 +817,6 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
     key.materials = hash_bytes(key.materials, textures, mesh.materials * sizeof *textures);
     /* the corners hold no color: the light and the palettes go to the
      * shader with each draw */
-    (void)nearest;
     key.tint = d.tint;
     key.points = mesh.count;
     key.meshsets = mesh.meshsets;
@@ -884,7 +917,7 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
                     entry = aged;
                     goto drawn;
                 }
-                out.normal[k] = static_cast<int16_t>(lrintf(n[k] * LIT_NORMAL_SCALE));
+                out.normal[k] = static_cast<int16_t>(nearest_int(n[k] * LIT_NORMAL_SCALE, nearest));
             }
             out.normal[3] = 0;
         }
@@ -1148,6 +1181,28 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         /* Make each meshset's whole span before gathering its corners.
          * Blended corners go directly into the sort's triangle records;
          * opaque corners already have their final output order. */
+        /* how this meshset's corners take their colors, worked once for
+         * them all, as the chain of the shade's mode and the material's
+         * flags gave it for each corner. a draw with lights lights a point
+         * once for each material; one with no lights, or an unlit material,
+         * takes the material's color */
+        const bool unlit = (mat.flags & SA_MAT_UNLIT) != 0;
+        const CornerColor color =
+            shade.mode == SA_SHADE_LIGHTS
+                ? (lights == nullptr || unlit ? CORNER_DIFFUSE : CORNER_LIT)
+            : shade.mode == SA_SHADE_LINEAR && unlit ? CORNER_DIFFUSE
+            : shade.mode != SA_SHADE_PALETTE           ? CORNER_SCALED
+            : (mat.flags & SA_MAT_CONSTANT)            ? CORNER_CONSTANT
+            : blended && (unlit || white)              ? CORNER_ALPHA_WHITE
+            : blended                                  ? CORNER_ALPHA
+            : white                                    ? CORNER_WHITE
+                                                       : CORNER_PLAIN;
+        const bool texel_offset = shade.mode == SA_SHADE_PALETTE && unlit &&
+                                  (mat.flags & SA_MAT_TEXTURE) != 0;
+        const bool env = (mat.flags & SA_MAT_ENV) != 0;
+        const uint32_t diffuse = mat.diffuse;
+        const uint32_t lit_mark = head.material + 1U;
+        const uint32_t constant_base = alpha | (tint & 0xffffff);
         uint32_t blend_first = static_cast<uint32_t>(blend_list_.size());
         if (blended) {
             blend_list_.resize(blend_list_.size() + corner_count / 3);
@@ -1176,47 +1231,48 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                     uint32_t o = offset_[i];
 
                     memcpy(out.at, &world_[i * 3], sizeof out.at);
-                    if (shade.mode == SA_SHADE_LIGHTS) {
+                    switch (color) {
+                    case CORNER_LIT:
                         /* a point is lit once for each material, as
-                         * njModel.c's lit_key keeps it. a draw with no lights
-                         * and an unlit material take the material's color */
-                        if (lights == nullptr || (mat.flags & SA_MAT_UNLIT)) {
-                            b = mat.diffuse;
-                            o = 0;
-                        } else {
-                            if (lit_[i] != head.material + 1U) {
-                                ninja_lit(*lights, mat, &world_[i * 3],
-                                          &normal_[i * 3], base_[i], offset_[i]);
-                                lit_[i] = head.material + 1U;
-                            }
-                            b = base_[i];
-                            o = offset_[i];
+                         * njModel.c's lit_key keeps it */
+                        if (lit_[i] != lit_mark) {
+                            ninja_lit(*lights, mat, &world_[i * 3],
+                                      &normal_[i * 3], base_[i], offset_[i]);
+                            lit_[i] = lit_mark;
                         }
-                    } else if (shade.mode == SA_SHADE_LINEAR &&
-                               (mat.flags & SA_MAT_UNLIT)) {
-                        b = mat.diffuse;
+                        b = base_[i];
+                        o = offset_[i];
+                        break;
+                    case CORNER_DIFFUSE:
+                        b = diffuse;
                         o = 0;
-                    } else if (shade.mode != SA_SHADE_PALETTE) {
-                        b = ninja_scaled(mat.diffuse, intensity_[i]);
+                        break;
+                    case CORNER_SCALED:
+                        b = ninja_scaled(diffuse, intensity_[i]);
                         o = 0;
-                    } else if (mat.flags & SA_MAT_CONSTANT) {
-                        b = alpha | (tint & 0xffffff);
-                    } else if (blended && ((mat.flags & SA_MAT_UNLIT) || white)) {
+                        break;
+                    case CORNER_CONSTANT:
+                        b = constant_base;
+                        break;
+                    case CORNER_ALPHA_WHITE:
                         b = alpha | 0xffffff;
-                    } else if (blended) {
+                        break;
+                    case CORNER_ALPHA:
                         b = alpha | (b & 0xffffff);
-                    } else if (white) {
+                        break;
+                    case CORNER_WHITE:
                         b |= 0xffffff;
+                        break;
+                    case CORNER_PLAIN:
+                        break;
                     }
-                    if (shade.mode == SA_SHADE_PALETTE &&
-                        (mat.flags & SA_MAT_UNLIT) &&
-                        (mat.flags & SA_MAT_TEXTURE)) {
+                    if (texel_offset) {
                         uint32_t word = SA_PALETTES * SA_PALETTE_ENTRIES * 2 + i;
                         o = word < WORDS ? rgba(words[word]) : 0;
                     }
                     out.base = want_palette ? b : rgba(b);
                     out.offset = want_palette ? o : rgba(o);
-                    if (mat.flags & SA_MAT_ENV) {
+                    if (env) {
                         out.uv[0] = env_[i * 2];
                         out.uv[1] = env_[i * 2 + 1];
                     } else if (uv != nullptr) {
