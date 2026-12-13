@@ -2005,6 +2005,9 @@ constexpr float EFFECTS_FULL = 0.9F;
 constexpr uint64_t EFFECTS_RETRY = 10;
 constexpr uint64_t EFFECTS_LONGEST = 600;
 uint32_t effects_bypasses;
+/* the mixing's rate on an Old 3DS that mixes on the game's core: the DSP's
+ * own, 268111856 / 8192 Hz */
+constexpr double AUDIO_RATE_OLD = 32728.49609375;
 /* the effects stay off for good: an Old 3DS mixing on the game's core, where
  * they'd take the game's time. the system core's mixing, which can't keep
  * up with them, left them off there as well */
@@ -2015,7 +2018,7 @@ void guard_mixing(Backend &b, uint64_t mixing_ticks)
     static float load;
     static uint64_t back_at, tried_at, wait = EFFECTS_RETRY;
     static bool retried;
-    const float buffer_ticks = (float)AUDIO_FRAMES * SYSCLOCK_ARM11 / SA_PC_SOUND_RATE;
+    const float buffer_ticks = (float)AUDIO_FRAMES * SYSCLOCK_ARM11 / (float)b.sound.rate();
     uint64_t now = svcGetSystemTick();
 
     load += ((float)mixing_ticks / buffer_ticks - load) / 8.0F;
@@ -2109,7 +2112,15 @@ void open_sound(Backend &b)
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     ndspChnReset(0);
     ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
-    ndspChnSetRate(0, (float)SA_PC_SOUND_RATE);
+    /* an Old 3DS that mixes on the game's core, its drawing on the system
+     * core, mixes at the DSP's own rate, about three quarters of the AICA's:
+     * a quarter of the mixing goes, which took half the game's core where
+     * the music plays nine voices and more (Twinkle Park, Final Egg). what a
+     * 3DS's speakers play lies below it */
+    if (sa3ds_drawing_thread != 0 && !sa3ds_has_core2) {
+        b.sound.set_rate(AUDIO_RATE_OLD);
+    }
+    ndspChnSetRate(0, (float)b.sound.rate());
     ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
     memset(b.waves, 0, sizeof b.waves);
     for (uint32_t i = 0; i < AUDIO_BUFFERS; i++) {
@@ -2139,6 +2150,7 @@ void open_sound(Backend &b)
     if (game_first) {
         b.sound.bypass_effects(true);
         effects_held = true;
+
         if ((b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 0, false)) != nullptr) {
             core = 0;
         }
