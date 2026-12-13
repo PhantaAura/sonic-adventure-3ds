@@ -12,6 +12,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <unordered_map>
 #include <vector>
@@ -106,6 +107,24 @@ struct BlendTriangle {
     float own_z;
     bool screen;
 };
+
+/* a blend triangle's place in the order finish draws them, as a number
+ * that sorts in that order: the screen's after the rest, within each the
+ * greater z first, and in a tie the lesser index. -0 counts as +0; a z
+ * that is no number must already be taken as -infinity */
+inline uint64_t blend_order_key(float z, uint32_t at, bool screen)
+{
+    float zero_folded = z == 0.0F ? 0.0F : z;
+    uint32_t bits;
+
+    memcpy(&bits, &zero_folded, sizeof bits);
+    /* the floats' order as unsigned numbers, then turned: the greater z the
+     * lesser number */
+    uint32_t ascending = bits & 0x80000000U ? ~bits : bits | 0x80000000U;
+
+    return static_cast<uint64_t>(screen ? 1 : 0) << 63 |
+           static_cast<uint64_t>(~ascending) << 31 | (at & 0x7fffffffU);
+}
 
 class Scene {
 public:
@@ -297,22 +316,11 @@ private:
     std::vector<Vertex> vertices_;
     std::vector<Batch> batches_;
     std::vector<BlendTriangle> blend_list_;
-    /* the blend list's sort keys, one a triangle: finish sorts these, where
-     * a sort of the triangles themselves moved some 130 bytes each, many
-     * times over, and took a 3DS a third of its drawing */
-    struct BlendKey {
-        float z;
-        /* The high bit records screen space. The remaining bits retain
-         * the triangle's index and stable tie order. Depth stays a float. */
-        uint32_t order;
-        BlendKey() = default;
-        BlendKey(float depth, uint32_t at, bool screen)
-            : z(depth), order(at | (screen ? 0x80000000U : 0)) {}
-        bool screen() const { return (order & 0x80000000U) != 0; }
-        uint32_t at() const { return order & 0x7fffffffU; }
-    };
-    static_assert(sizeof(BlendKey) == 8, "a blend sort key is two words");
-    std::vector<BlendKey> blend_keys_;
+    /* the blend list's order keys, one a triangle (blend_order_key):
+     * finish sorts these as numbers, where a sort of the triangles
+     * themselves moved some 130 bytes each, many times over, and took a 3DS
+     * a third of its drawing */
+    std::vector<uint64_t> blend_keys_;
     /* a draw's points as placed() places and lights them. these keep their
      * room from draw to draw */
     std::vector<float> world_;

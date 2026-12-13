@@ -81,6 +81,19 @@ void palette_triangle(Vertex *tri, const uint16_t *corners, const float *uv,
     }
 }
 
+/* whether two states are the same, as memcmp of their bytes says: a State
+ * has no padding */
+inline bool same_state(const State &a, const State &b)
+{
+    static_assert(sizeof(State) == 20, "a state is five words");
+    uint32_t x[5], y[5];
+
+    memcpy(x, &a, sizeof x);
+    memcpy(y, &b, sizeof y);
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
+            (x[4] ^ y[4])) == 0;
+}
+
 /* append triangles of one state to list. they join the last batch where it
  * has the same state */
 void add(std::vector<Vertex> &list, std::vector<Batch> &batches,
@@ -1665,7 +1678,9 @@ void Scene::finish()
     /* each triangle's key: a screen's triangle sorts by its own z, and
      * another by its draw's or its own as the blend says, or keeps its
      * place. a tie keeps the draws' order, the triangle's place deciding, as
-     * a stable sort of the triangles does */
+     * a stable sort of the triangles does. the keys sort as plain numbers
+     * (blend_order_key), where a comparison of floats took the drawing's
+     * core 2 ms a vsync at Ice Cap's 2,000 triangles */
     static_assert(MOST_TRIANGLES < 0x80000000U,
                   "a blend key needs a bit beyond the triangle index");
     blend_keys_.resize(blend_list_.size());
@@ -1674,25 +1689,25 @@ void Scene::finish()
         float z = t.screen ? t.own_z : by_draw ? t.draw_z : by_own ? t.own_z : 0.0F;
 
         /* a z that is no number would leave the order no order at all */
-        blend_keys_[i] = BlendKey{z == z ? z : -INFINITY, i, t.screen};
+        blend_keys_[i] = blend_order_key(z == z ? z : -INFINITY, i, t.screen);
     }
-    std::sort(blend_keys_.begin(), blend_keys_.end(),
-              [](const BlendKey &a, const BlendKey &b) {
-                  if (a.screen() != b.screen()) {
-                      return b.screen();
-                  }
-                  if (a.z > b.z) {
-                      return true;
-                  }
-                  if (b.z > a.z) {
-                      return false;
-                  }
-                  return a.order < b.order;
-              });
-    for (const BlendKey &k : blend_keys_) {
-        const BlendTriangle &t = blend_list_[k.at()];
+    std::sort(blend_keys_.begin(), blend_keys_.end());
+    /* add's work for each triangle in turn, its room made once and the
+     * states compared word by word: a triangle joins the last batch where
+     * that holds its state and ends where the list does */
+    vertices_.reserve(vertices_.size() + 3 * blend_keys_.size());
+    for (uint64_t k : blend_keys_) {
+        const BlendTriangle &t = blend_list_[static_cast<uint32_t>(k) & 0x7fffffffU];
 
-        add(vertices_, batches_, t.state, t.corners, 3);
+        if (batches_.empty() || !same_state(batches_.back().state, t.state) ||
+            batches_.back().first + batches_.back().count != vertices_.size()) {
+            Batch b;
+            b.state = t.state;
+            b.first = static_cast<uint32_t>(vertices_.size());
+            batches_.push_back(b);
+        }
+        vertices_.insert(vertices_.end(), t.corners, t.corners + 3);
+        batches_.back().count += 3;
     }
     /* under reuse, the next picture's begin() keeps it for its replays */
     if (!reuse_) {
