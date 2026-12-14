@@ -502,4 +502,14 @@ void native_play_open(const char *disc, int recorded)
         native_pad_read = read_pad;
     }
     native_rumble = rumble;
+    /* the first pad's VMU, drawn on the bottom screen while the HUD stays
+     * on the top one (backend.cpp) */
+    {
+        extern int sa3ds_hud_bottom;
+        extern void sa3ds_vmu_show(const uint8_t *bitmap);
+
+        if (!sa3ds_hud_bottom) {
+            native_vmu_show = sa3ds_vmu_show;
+        }
+    }
 }

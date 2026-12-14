@@ -110,6 +110,9 @@ extern void (*native_pad_read)(void *pad);
  * call of 0 ms only answers. native_play_open sets it beside
  * native_pad_read */
 extern int (*native_rumble)(uint32_t strength, uint32_t ms, uint32_t fade_ms);
+/* the first pad's VMU screen, where the host shows one: each picture the game
+ * writes, 192 bytes (lcd.c). NULL holds no VMU */
+extern void (*native_vmu_show)(const uint8_t *bitmap);
 /* name, open to read, in the game's current directory on the disc, or null.
  * its case doesn't count, as for gdFsOpen */
 FILE *native_disc_file(const char *name);

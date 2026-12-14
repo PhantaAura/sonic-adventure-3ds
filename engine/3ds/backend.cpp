@@ -144,6 +144,13 @@ constexpr int BOTTOM_H = 240;
  * picture's pixel at 0.625, so they show 1.6 times as large. the rest of the
  * 2D, a tally's or a menu's, stays on the top screen where the game drew it */
 constexpr float HUD_SCALE = 1.0F;
+/* where the HUD goes in play: by default it stays on the top screen, each
+ * sprite drawn toward its anchor (a third of the picture's width or height
+ * from its edge, else its middle) at sa3ds_hud_scale percent, which leaves
+ * the bottom screen to the VMU. settings.txt's "hud bottom" moves it to the
+ * bottom screen as above, and "hudscale N" sets the percent */
+extern "C" int sa3ds_hud_bottom, sa3ds_hud_scale;
+int sa3ds_hud_bottom = 0, sa3ds_hud_scale = 80;
 /* the sound's buffers on the DSP, and the frames of two samples each holds:
  * four of 1024 frames keep some 90 ms ahead of the DSP */
 constexpr uint32_t AUDIO_BUFFERS = 4;
@@ -1189,6 +1196,100 @@ uint32_t backdrop(Backend &b, uint32_t at)
     return at + 6;
 }
 
+/* the first pad's VMU, on the bottom screen where the HUD stays on top: the
+ * last picture the game wrote (engine/native/lcd.c), from the game's thread
+ * into one of two buffers, which the drawing reads whole */
+constexpr int VMU_W = 48, VMU_H = 32, VMU_BYTES = VMU_W * VMU_H / 8;
+/* each LCD pixel at 5 bottom pixels square, the screen 240 by 160, in a
+ * shell 20 wider each side and 25 taller above and below */
+constexpr float VMU_DOT = 5.0F;
+constexpr float VMU_LEFT = (BOTTOM_W - VMU_W * VMU_DOT) / 2.0F;
+constexpr float VMU_TOP = 30.0F;
+/* RGBA bytes, as Corner.color holds them: the shell a clear blue, the LCD's
+ * ground a grey green and its pixels a dark green */
+constexpr uint32_t VMU_SHELL = 0xffd8a070;  /* 70 a0 d8 */
+constexpr uint32_t VMU_GROUND = 0xff9cc4b0; /* b0 c4 9c */
+constexpr uint32_t VMU_INK = 0xff283428;    /* 28 34 28 */
+uint8_t vmu_pictures[2][VMU_BYTES];
+volatile int vmu_latest = -1;
+
+extern "C" void sa3ds_vmu_show(const uint8_t *bitmap)
+{
+    int next = vmu_latest == 0 ? 1 : 0;
+
+    memcpy(vmu_pictures[next], bitmap, VMU_BYTES);
+    __sync_synchronize();
+    vmu_latest = next;
+}
+
+/* a rectangle of the bottom screen, x and y its pixels from the top left, as
+ * six corners at at */
+/* whether the game has a VMU screen to show (front.c set the hook) */
+extern "C" void (*native_vmu_show)(const uint8_t *bitmap);
+bool native_vmu_show_on()
+{
+    return native_vmu_show != nullptr;
+}
+
+void bottom_rect(Backend &b, uint32_t at, float x0, float y0, float x1, float y1,
+                 uint32_t color)
+{
+    static const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+
+    for (int k = 0; k < 6; k++) {
+        Corner &c = b.corners[at + k];
+        float x = order[k][0] ? x1 : x0, y = order[k][1] ? y1 : y0;
+
+        c.at[0] = 1.0F - y / (BOTTOM_H / 2.0F);
+        c.at[1] = 1.0F - x / (BOTTOM_W / 2.0F);
+        c.at[2] = -NEAR;
+        c.at[3] = 1.0F;
+        c.uv[0] = 0.0F;
+        c.uv[1] = 0.0F;
+        c.color = color;
+    }
+}
+
+/* the VMU's corners from at: its shell, its screen's ground, and a
+ * rectangle for each run of lit pixels in a row. it returns the corner after
+ * them, or at where they don't fit */
+uint32_t vmu_panel(Backend &b, uint32_t at)
+{
+    int latest = vmu_latest;
+    const uint8_t *picture = latest < 0 ? nullptr : vmu_pictures[latest];
+    uint32_t most = 2 + VMU_W * VMU_H / 2;
+
+    if (at + 6 * most > most_corners) {
+        return at;
+    }
+    uint32_t to = at;
+
+    bottom_rect(b, to, VMU_LEFT - 20.0F, VMU_TOP - 25.0F, BOTTOM_W - VMU_LEFT + 20.0F,
+                VMU_TOP + VMU_H * VMU_DOT + 25.0F, VMU_SHELL);
+    to += 6;
+    bottom_rect(b, to, VMU_LEFT, VMU_TOP, VMU_LEFT + VMU_W * VMU_DOT, VMU_TOP + VMU_H * VMU_DOT,
+                VMU_GROUND);
+    to += 6;
+    for (int y = 0; picture && y < VMU_H; y++) {
+        for (int x = 0; x < VMU_W;) {
+            if (!(picture[(y * VMU_W + x) / 8] >> (7 - x % 8) & 1)) {
+                x++;
+                continue;
+            }
+            int run = x;
+
+            while (run < VMU_W && (picture[(y * VMU_W + run) / 8] >> (7 - run % 8) & 1)) {
+                run++;
+            }
+            bottom_rect(b, to, VMU_LEFT + x * VMU_DOT, VMU_TOP + y * VMU_DOT,
+                        VMU_LEFT + run * VMU_DOT, VMU_TOP + (y + 1) * VMU_DOT, VMU_INK);
+            to += 6;
+            x = run;
+        }
+    }
+    return to;
+}
+
 void draw_backdrop(Backend &b, uint32_t first)
 {
     set_place(b, false);
@@ -1316,7 +1417,7 @@ void render(Backend &b)
             geometry_overflow_pictures.fetch_add(1, std::memory_order_relaxed);
             break;
         }
-        if (screen && play && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
+        if (screen && play && sa3ds_hud_bottom && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
             /* the HUD's, to the bottom screen: each triangle keeps the
              * corner of the picture its middle lies nearest */
             for (uint32_t i = 0; i + 2 < batch.count; i += 3) {
@@ -1331,7 +1432,32 @@ void render(Backend &b)
             guard(&b.corners[sent], batch.count / 3 * 3, screen_safe);
             under.push_back(Placed{&batch, sent, batch.count / 3 * 3});
         } else {
-            if (screen) {
+            if (screen && play && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
+                /* the HUD on the top screen: each triangle drawn toward its
+                 * anchor, which its middle's third of the picture gives */
+                const float scale = sa3ds_hud_scale / 100.0F;
+                uint32_t whole = batch.count / 3 * 3;
+
+                for (uint32_t i = 0; i < whole; i += 3) {
+                    const pc::Vertex *tri = &vertices[batch.first + i];
+                    float x = (tri[0].at[0] + tri[1].at[0] + tri[2].at[0]) / 3.0F;
+                    float y = (tri[0].at[1] + tri[1].at[1] + tri[2].at[1]) / 3.0F;
+                    float ax = x < 640.0F / 3.0F ? 0.0F : x > 1280.0F / 3.0F ? 640.0F : 320.0F;
+                    float ay = y < 480.0F / 3.0F ? 0.0F : y > 960.0F / 3.0F ? 480.0F : 240.0F;
+
+                    for (uint32_t k = 0; k < 3; k++) {
+                        pc::Vertex v = tri[k];
+
+                        v.at[0] = ax + (v.at[0] - ax) * scale;
+                        v.at[1] = ay + (v.at[1] - ay) * scale;
+                        place(v, true, u.view, b.lens, b.camera, b.corners[sent + i + k]);
+                    }
+                }
+                for (uint32_t i = whole; i < batch.count; i++) {
+                    place(vertices[batch.first + i], true, u.view, b.lens, b.camera,
+                          b.corners[sent + i]);
+                }
+            } else if (screen) {
                 for (uint32_t i = 0; i < batch.count; i++) {
                     place(vertices[batch.first + i], true, u.view, b.lens, b.camera,
                           b.corners[sent + i]);
@@ -1378,6 +1504,12 @@ void render(Backend &b)
     uint32_t drop = sent;
 
     sent = backdrop(b, sent);
+    /* the VMU over the backdrop, where the HUD stays on the top screen */
+    uint32_t vmu_from = sent;
+
+    if (!sa3ds_hud_bottom && native_vmu_show_on()) {
+        sent = vmu_panel(b, sent);
+    }
     sa3ds_ticks_parts[1] += sa3ds_profile_tick() - part_at;
     part_at = sa3ds_profile_tick();
     GSPGPU_FlushDataCache(b.corners, sent * sizeof(Corner));
@@ -1409,8 +1541,12 @@ void render(Backend &b)
     C3D_RenderTargetClear(b.bottom, C3D_CLEAR_ALL, 0x000000ff, 0);
     C3D_FrameDrawOn(b.bottom);
     C3D_CullFace(GPU_CULL_NONE);
-    if (sent > drop) {
+    if (vmu_from > drop) {
         draw_backdrop(b, drop);
+    }
+    if (sent > vmu_from) {
+        /* the backdrop's state draws the VMU's flat rectangles too */
+        C3D_DrawArrays(GPU_TRIANGLES, (int)vmu_from, (int)(sent - vmu_from));
     }
     sa3ds_draw_step = 5;
     draw_batches(b, under, 0.0F, false);
