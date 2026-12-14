@@ -32,6 +32,7 @@
 #include "pvr.h"
 #include "runtime.h"
 #include "sa_3ds.h"
+#include "save_file.h"
 #include "garden_view.h"
 #include "../native/vmu.h"
 
@@ -2601,6 +2602,9 @@ sa_result sa_storage_read(sa_engine *engine, const char *name, void *buffer,
         (buffer == nullptr && bytes != 0)) {
         return SA_ERR_INVALID;
     }
+    if (!sa3ds_save::recover(name)) {
+        return SA_ERR_IO;
+    }
     if (!(file = fopen(name, "rb"))) {
         return errno == ENOENT ? SA_ERR_MISSING : SA_ERR_IO;
     }
@@ -2642,8 +2646,7 @@ sa_result sa_storage_write(sa_engine *engine, const char *name,
         remove(fresh.c_str());
         return SA_ERR_IO;
     }
-    remove(name);
-    if (rename(fresh.c_str(), name) != 0) {
+    if (!sa3ds_save::install(name, fresh.c_str())) {
         return SA_ERR_IO;
     }
     return finished(*engine, (int32_t)put, request);
