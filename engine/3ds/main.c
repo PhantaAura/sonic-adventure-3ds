@@ -597,6 +597,10 @@ static void read_settings(void)
             extern int sa3ds_hud_bottom;
 
             sa3ds_hud_bottom = 1;
+        } else if (sscanf(line, "gardentab %d", &n) == 1) {
+            extern void sa3ds_garden_tab(int tab);
+
+            sa3ds_garden_tab(n);
         } else if (sscanf(line, "hudscale %d", &n) == 1) {
             extern int sa3ds_hud_scale;
 

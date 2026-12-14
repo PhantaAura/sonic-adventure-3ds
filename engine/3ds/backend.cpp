@@ -32,6 +32,8 @@
 #include "pvr.h"
 #include "runtime.h"
 #include "sa_3ds.h"
+#include "garden_view.h"
+#include "font5x7.h"
 #include "sa_pc.h"
 #include "sa_sa1.h"
 #include "scene.h"
@@ -1222,8 +1224,6 @@ extern "C" void sa3ds_vmu_show(const uint8_t *bitmap)
     vmu_latest = next;
 }
 
-/* a rectangle of the bottom screen, x and y its pixels from the top left, as
- * six corners at at */
 /* whether the game has a VMU screen to show (front.c set the hook) */
 extern "C" void (*native_vmu_show)(const uint8_t *bitmap);
 bool native_vmu_show_on()
@@ -1231,45 +1231,43 @@ bool native_vmu_show_on()
     return native_vmu_show != nullptr;
 }
 
-void bottom_rect(Backend &b, uint32_t at, float x0, float y0, float x1, float y1,
-                 uint32_t color)
+/* a rectangle of the bottom screen, as six corners onto out: x and y its
+ * pixels from the top left, u and v its texture's from the top left */
+void bottom_quad(std::vector<Corner> &out, float x0, float y0, float x1, float y1,
+                 uint32_t color, float u0 = 0.0F, float v0 = 0.0F, float u1 = 0.0F,
+                 float v1 = 0.0F)
 {
     static const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
 
     for (int k = 0; k < 6; k++) {
-        Corner &c = b.corners[at + k];
-        float x = order[k][0] ? x1 : x0, y = order[k][1] ? y1 : y0;
+        Corner c;
+        bool right = order[k][0] != 0, lower = order[k][1] != 0;
+        float x = right ? x1 : x0, y = lower ? y1 : y0;
 
         c.at[0] = 1.0F - y / (BOTTOM_H / 2.0F);
         c.at[1] = 1.0F - x / (BOTTOM_W / 2.0F);
         c.at[2] = -NEAR;
         c.at[3] = 1.0F;
-        c.uv[0] = 0.0F;
-        c.uv[1] = 0.0F;
+        c.uv[0] = right ? u1 : u0;
+        c.uv[1] = lower ? v1 : v0;
         c.color = color;
+        out.push_back(c);
     }
 }
 
-/* the VMU's corners from at: its shell, its screen's ground, and a
- * rectangle for each run of lit pixels in a row. it returns the corner after
- * them, or at where they don't fit */
-uint32_t vmu_panel(Backend &b, uint32_t at)
+/* the VMU at dot bottom pixels a pixel, its screen's top at top, centred
+ * across: its shell, its screen's ground, and a rectangle for each run of
+ * lit pixels in a row */
+void vmu_rects(std::vector<Corner> &flat, float dot, float top)
 {
     int latest = vmu_latest;
     const uint8_t *picture = latest < 0 ? nullptr : vmu_pictures[latest];
-    uint32_t most = 2 + VMU_W * VMU_H / 2;
+    float left = (BOTTOM_W - VMU_W * dot) / 2.0F;
+    float pad = dot * 4.0F;
 
-    if (at + 6 * most > most_corners) {
-        return at;
-    }
-    uint32_t to = at;
-
-    bottom_rect(b, to, VMU_LEFT - 20.0F, VMU_TOP - 25.0F, BOTTOM_W - VMU_LEFT + 20.0F,
-                VMU_TOP + VMU_H * VMU_DOT + 25.0F, VMU_SHELL);
-    to += 6;
-    bottom_rect(b, to, VMU_LEFT, VMU_TOP, VMU_LEFT + VMU_W * VMU_DOT, VMU_TOP + VMU_H * VMU_DOT,
-                VMU_GROUND);
-    to += 6;
+    bottom_quad(flat, left - pad, top - pad, left + VMU_W * dot + pad, top + VMU_H * dot + pad,
+                VMU_SHELL);
+    bottom_quad(flat, left, top, left + VMU_W * dot, top + VMU_H * dot, VMU_GROUND);
     for (int y = 0; picture && y < VMU_H; y++) {
         for (int x = 0; x < VMU_W;) {
             if (!(picture[(y * VMU_W + x) / 8] >> (7 - x % 8) & 1)) {
@@ -1281,13 +1279,263 @@ uint32_t vmu_panel(Backend &b, uint32_t at)
             while (run < VMU_W && (picture[(y * VMU_W + run) / 8] >> (7 - run % 8) & 1)) {
                 run++;
             }
-            bottom_rect(b, to, VMU_LEFT + x * VMU_DOT, VMU_TOP + y * VMU_DOT,
-                        VMU_LEFT + run * VMU_DOT, VMU_TOP + (y + 1) * VMU_DOT, VMU_INK);
-            to += 6;
+            bottom_quad(flat, left + x * dot, top + y * dot, left + run * dot,
+                        top + (y + 1) * dot, VMU_INK);
             x = run;
         }
     }
-    return to;
+}
+
+/* the garden's menu (garden_view.h): the game's thread hands over its view
+ * of the garden's Chao each frame, through two buffers as the VMU's
+ * pictures. a tap picks the tab and the Chao (sa_input_sample) */
+sa1_garden_view garden_views[2];
+volatile int garden_latest = -1;
+enum { TAB_VMU, TAB_CHAO, TAB_ADVENTURE, TABS };
+volatile int garden_tab = TAB_VMU, garden_pick = 0;
+/* settings.txt's "gardentab N": the tab a garden's menu starts on */
+extern "C" void sa3ds_garden_tab(int tab)
+{
+    garden_tab = tab < 0 ? 0 : tab >= TABS ? TABS - 1 : tab;
+}
+
+extern "C" void sa3ds_garden_publish(const sa1_garden_view *view)
+{
+    int next = garden_latest == 0 ? 1 : 0;
+
+    garden_views[next] = *view;
+    __sync_synchronize();
+    garden_latest = next;
+}
+
+const sa1_garden_view *garden_now()
+{
+    int latest = garden_latest;
+
+    return latest < 0 || garden_views[latest].garden < 0 ? nullptr : &garden_views[latest];
+}
+
+/* the letters' texture: font5x7.h's 64, sixteen to a row of cells 8 texels
+ * square, white where a letter's pixel is and clear elsewhere, in the
+ * PICA200's 8 by 8 tiles. seen in Azahar, bottom_text's v of 1 at a cell
+ * row's top reads the first tiles' first rows */
+constexpr int FONT_TEX_W = 128, FONT_TEX_H = 32;
+C3D_Tex font_tex;
+bool font_made = false;
+
+void make_font()
+{
+    if (font_made || !C3D_TexInit(&font_tex, FONT_TEX_W, FONT_TEX_H, GPU_RGBA8)) {
+        return;
+    }
+    C3D_TexSetFilter(&font_tex, GPU_NEAREST, GPU_NEAREST);
+    uint32_t *texels = static_cast<uint32_t *>(font_tex.data);
+
+    for (int y = 0; y < FONT_TEX_H; y++) {
+        for (int x = 0; x < FONT_TEX_W; x++) {
+            int letter = (y / 8) * 16 + x / 8, gx = x % 8, gy = y % 8;
+            bool on = gx < 5 && gy < 7 && (font5x7[letter][gy] >> (4 - gx) & 1);
+            /* as bottom_text's v takes the cells, from the top: so a sample
+             * at 1 - y / height reads row y of tile row y / 8 */
+            uint32_t tile = (y >> 3) * (FONT_TEX_W >> 3) + (x >> 3);
+            uint32_t morton = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 |
+                              (x & 4) << 2 | (y & 4) << 3;
+
+            texels[tile * 64 + morton] = on ? 0xffffffffU : 0;
+        }
+    }
+    C3D_TexFlush(&font_tex);
+    font_made = true;
+}
+
+/* text at x, y (its top left), each letter scale bottom pixels a pixel and
+ * 6 scale apart. lower case shows as upper, and a letter past the font as
+ * a space. it returns the x after the last */
+float bottom_text(std::vector<Corner> &text, float x, float y, int scale, uint32_t color,
+                  const char *s)
+{
+    /* on whole pixels: a letter half a pixel across samples its texels at
+     * their edges, and the nearest takes the neighbour's */
+    x = floorf(x + 0.5F);
+    y = floorf(y + 0.5F);
+    for (; *s; s++, x += 6.0F * scale) {
+        int c = (unsigned char)*s;
+
+        c = c >= 'a' && c <= 'z' ? c - 32 : c;
+        if (c <= 32 || c > 95) {
+            continue;
+        }
+        int letter = c - 32, cx = letter % 16, cy = letter / 16;
+        float u0 = cx * 8.0F / FONT_TEX_W, u1 = (cx * 8.0F + 5.0F) / FONT_TEX_W;
+        float v0 = 1.0F - cy * 8.0F / FONT_TEX_H, v1 = 1.0F - (cy * 8.0F + 7.0F) / FONT_TEX_H;
+
+        bottom_quad(text, x, y, x + 5.0F * scale, y + 7.0F * scale, color, u0, v0, u1, v1);
+    }
+    return x;
+}
+
+float text_width(const char *s, int scale)
+{
+    return strlen(s) * 6.0F * scale - scale;
+}
+
+/* RGBA bytes, as Corner.color holds them */
+constexpr uint32_t MENU_BAR = 0xff4a2810;     /* 10 28 4a */
+constexpr uint32_t MENU_TAB = 0xff703c1c;     /* 1c 3c 70 */
+constexpr uint32_t MENU_TAB_ON = 0xffd06f2d;  /* 2d 6f d0 */
+constexpr uint32_t MENU_WHITE = 0xffffffff;
+constexpr uint32_t MENU_GOLD = 0xff20d0f5;    /* f5 d0 20 */
+constexpr uint32_t MENU_TRACK = 0xff483020;   /* 20 30 48 */
+constexpr uint32_t MENU_GROUND = 0xff2a1608;  /* 08 16 2a */
+constexpr float MENU_BAR_H = 28.0F;
+/* the Chao page's arrows, which a tap within takes */
+constexpr float ARROW_Y0 = 34.0F, ARROW_Y1 = 60.0F, ARROW_W = 40.0F;
+
+const char *const chao_type_names[] = {"CHILD", "NORMAL", "SWIM", "FLY", "RUN",
+                                       "POWER", "CHAOS",  "EGG",  "NONE", "PARTNER"};
+
+/* a bar of value out of most, w wide, at x, y */
+void menu_bar(std::vector<Corner> &flat, float x, float y, float w, float h, int value, int most,
+              uint32_t color)
+{
+    float fill = value <= 0 ? 0.0F : value >= most ? w : w * value / most;
+
+    bottom_quad(flat, x, y, x + w, y + h, MENU_TRACK);
+    if (fill > 0.0F) {
+        bottom_quad(flat, x, y, x + fill, y + h, color);
+    }
+}
+
+/* the Chao page: the picked Chao's name between arrows, its type, age and
+ * HP, its four skills of 9999, then its hunger and sleep of 200 and its
+ * strongest feeling */
+void chao_page(std::vector<Corner> &flat, std::vector<Corner> &text, const sa1_garden_view &view)
+{
+    char line[48];
+
+    if (view.count == 0) {
+        const char *none = "NO CHAO HERE";
+
+        bottom_text(text, (BOTTOM_W - text_width(none, 2)) / 2.0F, 110.0F, 2, MENU_WHITE, none);
+        return;
+    }
+    int pick = garden_pick % view.count;
+    const sa1_garden_chao &c = view.chao[pick < 0 ? 0 : pick];
+
+    bottom_quad(flat, 6.0F, ARROW_Y0, 6.0F + ARROW_W, ARROW_Y1, MENU_TAB);
+    bottom_quad(flat, BOTTOM_W - 6.0F - ARROW_W, ARROW_Y0, BOTTOM_W - 6.0F, ARROW_Y1, MENU_TAB);
+    bottom_text(text, 6.0F + (ARROW_W - 10.0F) / 2.0F, 40.0F, 2, MENU_WHITE, "<");
+    bottom_text(text, BOTTOM_W - 6.0F - ARROW_W + (ARROW_W - 10.0F) / 2.0F, 40.0F, 2, MENU_WHITE,
+                ">");
+    const char *name = c.name[0] ? c.name : "(NO NAME)";
+
+    bottom_text(text, (BOTTOM_W - text_width(name, 2)) / 2.0F, 40.0F, 2, MENU_WHITE, name);
+    snprintf(line, sizeof line, "%d/%d", pick + 1, view.count);
+    bottom_text(text, (BOTTOM_W - text_width(line, 1)) / 2.0F, 58.0F, 1, MENU_GOLD, line);
+    snprintf(line, sizeof line, "%s  AGE %ld  HP %u/%u",
+             c.type < sizeof chao_type_names / sizeof *chao_type_names ? chao_type_names[c.type]
+                                                                        : "?",
+             (long)c.age, c.hp, c.hp_max);
+    bottom_text(text, (BOTTOM_W - text_width(line, 1)) / 2.0F, 72.0F, 1, MENU_WHITE, line);
+
+    static const char *const skill_names[4] = {"SWIM", "FLY", "RUN", "POWER"};
+    static const uint32_t skill_colors[4] = {0xffffa040, 0xffff70b0, 0xff60d060, 0xff4060ff};
+
+    for (int i = 0; i < 4; i++) {
+        float y = 90.0F + i * 22.0F;
+
+        bottom_text(text, 12.0F, y, 2, MENU_GOLD, skill_names[i]);
+        menu_bar(flat, 80.0F, y + 1.0F, 160.0F, 12.0F, c.skills[i], 9999, skill_colors[i]);
+        snprintf(line, sizeof line, "%u", c.skills[i]);
+        bottom_text(text, BOTTOM_W - 12.0F - text_width(line, 2), y, 2, MENU_WHITE, line);
+    }
+    static const char *const need_names[2] = {"HUNGER", "SLEEPY"};
+
+    for (int i = 0; i < 2; i++) {
+        float y = 182.0F + i * 16.0F;
+
+        bottom_text(text, 12.0F, y, 1, MENU_GOLD, need_names[i]);
+        menu_bar(flat, 80.0F, y, 160.0F, 7.0F, c.needs[i], 200,
+                 c.needs[i] > 150 ? 0xff3050ff : 0xff40c0c0);
+    }
+    static const char *const feeling_names[4] = {"HAPPY", "ANGRY", "SAD", "SCARED"};
+    int strongest = -1;
+
+    for (int i = 0; i < 4; i++) {
+        if (c.feelings[i] > 50 && (strongest < 0 || c.feelings[i] > c.feelings[strongest])) {
+            strongest = i;
+        }
+    }
+    snprintf(line, sizeof line, "FEELS %s", strongest < 0 ? "CALM" : feeling_names[strongest]);
+    bottom_text(text, 12.0F, 220.0F, 1, MENU_WHITE, line);
+}
+
+/* the bottom screen in a garden: a bar of three tabs, and under it the VMU,
+ * the Chao page or the adventure's. elsewhere the VMU alone */
+void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
+{
+    const sa1_garden_view *view = garden_now();
+
+    if (view == nullptr) {
+        vmu_rects(flat, VMU_DOT, VMU_TOP);
+        return;
+    }
+    static const char *const tab_names[TABS] = {"VMU", "CHAO", "VMU GAME"};
+    int tab = garden_tab;
+    float width = (float)BOTTOM_W / TABS;
+
+    bottom_quad(flat, 0.0F, 0.0F, BOTTOM_W, BOTTOM_H, MENU_GROUND);
+    bottom_quad(flat, 0.0F, 0.0F, BOTTOM_W, MENU_BAR_H, MENU_BAR);
+    for (int i = 0; i < TABS; i++) {
+        float x0 = i * width + 2.0F, x1 = (i + 1) * width - 2.0F;
+
+        bottom_quad(flat, x0, 2.0F, x1, MENU_BAR_H - 2.0F, i == tab ? MENU_TAB_ON : MENU_TAB);
+        bottom_text(text, (x0 + x1 - text_width(tab_names[i], 2)) / 2.0F, 7.0F, 2,
+                    i == tab ? MENU_WHITE : MENU_GOLD, tab_names[i]);
+    }
+    if (tab == TAB_VMU) {
+        vmu_rects(flat, 4.0F, MENU_BAR_H + 36.0F);
+    } else if (tab == TAB_CHAO) {
+        chao_page(flat, text, *view);
+    } else {
+        static const char *const lines[] = {"CHAO ADVENTURE", "", "PUT A CHAO IN THE VMS",
+                                            "STATION TO TAKE IT", "ON AN ADVENTURE.", "",
+                                            "COMING SOON"};
+
+        for (size_t i = 0; i < sizeof lines / sizeof *lines; i++) {
+            int scale = i == 0 ? 2 : 1;
+
+            bottom_text(text, (BOTTOM_W - text_width(lines[i], scale)) / 2.0F,
+                        60.0F + i * 18.0F, scale, i == 0 ? MENU_GOLD : MENU_WHITE, lines[i]);
+        }
+    }
+}
+
+/* a tap on the bottom screen, at its pixels from the top left: in a garden,
+ * on a tab, or on the Chao page's arrows */
+void bottom_tap(int x, int y)
+{
+    const sa1_garden_view *view = garden_now();
+
+    if (view == nullptr) {
+        return;
+    }
+    if (y < MENU_BAR_H) {
+        int tab = x * TABS / BOTTOM_W;
+
+        garden_tab = tab < 0 ? 0 : tab >= TABS ? TABS - 1 : tab;
+        return;
+    }
+    if (garden_tab == TAB_CHAO && view->count > 0 && y >= ARROW_Y0 - 6.0F &&
+        y <= ARROW_Y1 + 6.0F) {
+        int count = view->count;
+
+        if (x < 6 + ARROW_W + 10) {
+            garden_pick = (garden_pick % count + count - 1) % count;
+        } else if (x > BOTTOM_W - 6 - ARROW_W - 10) {
+            garden_pick = (garden_pick % count + 1) % count;
+        }
+    }
 }
 
 void draw_backdrop(Backend &b, uint32_t first)
@@ -1504,11 +1752,27 @@ void render(Backend &b)
     uint32_t drop = sent;
 
     sent = backdrop(b, sent);
-    /* the VMU over the backdrop, where the HUD stays on the top screen */
-    uint32_t vmu_from = sent;
+    /* the VMU, or a garden's menu, over the backdrop, where the HUD stays on
+     * the top screen: its flat rectangles, then its letters */
+    uint32_t vmu_from = sent, text_from = sent;
+    static std::vector<Corner> menu_flat, menu_text;
 
+    menu_flat.clear();
+    menu_text.clear();
     if (!sa3ds_hud_bottom && native_vmu_show_on()) {
-        sent = vmu_panel(b, sent);
+        bottom_menu(menu_flat, menu_text);
+        if (!font_made) {
+            menu_text.clear();
+        }
+        if (sent + menu_flat.size() + menu_text.size() <= most_corners) {
+            memcpy(&b.corners[sent], menu_flat.data(), menu_flat.size() * sizeof(Corner));
+            sent += menu_flat.size();
+            text_from = sent;
+            memcpy(&b.corners[sent], menu_text.data(), menu_text.size() * sizeof(Corner));
+            sent += menu_text.size();
+        } else {
+            text_from = sent;
+        }
     }
     sa3ds_ticks_parts[1] += sa3ds_profile_tick() - part_at;
     part_at = sa3ds_profile_tick();
@@ -1544,9 +1808,17 @@ void render(Backend &b)
     if (vmu_from > drop) {
         draw_backdrop(b, drop);
     }
-    if (sent > vmu_from) {
-        /* the backdrop's state draws the VMU's flat rectangles too */
-        C3D_DrawArrays(GPU_TRIANGLES, (int)vmu_from, (int)(sent - vmu_from));
+    if (text_from > vmu_from) {
+        /* the backdrop's state draws the menu's flat rectangles too */
+        C3D_DrawArrays(GPU_TRIANGLES, (int)vmu_from, (int)(text_from - vmu_from));
+    }
+    if (sent > text_from) {
+        /* its letters: the font's alpha over what lies under them */
+        C3D_TexBind(0, &font_tex);
+        combine(0, true);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        C3D_DrawArrays(GPU_TRIANGLES, (int)text_from, (int)(sent - text_from));
     }
     sa3ds_draw_step = 5;
     draw_batches(b, under, 0.0F, false);
@@ -1629,6 +1901,8 @@ sa_result sa::backend_create(sa_engine &engine)
     b->bottom = C3D_RenderTargetCreate(BOTTOM_H, BOTTOM_W, GPU_RB_RGBA8,
                                        GPU_RB_DEPTH24_STENCIL8);
     C3D_RenderTargetSetOutput(b->bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_FLAGS);
+    /* the garden menu's letters (bottom_text) */
+    make_font();
     b->shader_dvlb = DVLB_ParseFile((u32 *)draw_v_shbin, draw_v_shbin_size);
     shaderProgramInit(&b->program);
     shaderProgramSetVsh(&b->program, &b->shader_dvlb->DVLE[0]);
@@ -1764,6 +2038,13 @@ sa_result sa_input_sample(sa_engine *engine, uint32_t port, sa_pad *pad)
 
     hidScanInput();
     keys = hidKeysHeld();
+    /* a tap on the bottom screen goes to the garden's menu (bottom_tap) */
+    if (hidKeysDown() & KEY_TOUCH) {
+        touchPosition touch;
+
+        hidTouchRead(&touch);
+        bottom_tap(touch.px, touch.py);
+    }
     hidCircleRead(&circle);
     held |= keys & KEY_A ? PAD_A : 0;
     held |= keys & KEY_B ? PAD_B : 0;
