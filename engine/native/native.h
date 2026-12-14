@@ -316,6 +316,7 @@ void native_card_open(const char *path);
 /* the card's mini-game for a VMU to run, and its blocks back once it wrote
  * them (card.c) */
 uint32_t native_card_game(uint8_t *out);
+/* 1 saved, 0 retryable, -1 if the card no longer holds the same game. */
 int native_card_game_store(const uint8_t *image);
 /* the engine whose storage holds the card: play.c's, or null in a run
  * without one. card.c then reads and writes the file itself */

@@ -1524,7 +1524,7 @@ void chao_page(std::vector<Corner> &flat, std::vector<Corner> &text, const sa1_g
  * machine. the game's thread runs it in sa_input_sample, where the 3DS's
  * buttons go to it while it plays, and hands its screen over as the VMU's
  * pictures. what the game writes goes back to the card as the tab closes */
-enum { VMU_GAME_OFF, VMU_GAME_PLAYING, VMU_GAME_MISSING, VMU_GAME_ENDED };
+enum { VMU_GAME_OFF, VMU_GAME_PLAYING, VMU_GAME_MISSING, VMU_GAME_ENDED, VMU_GAME_RETRY, VMU_GAME_CHANGED };
 struct vmu vmu_machine;
 uint8_t *vmu_flash;
 volatile int vmu_game_state = VMU_GAME_OFF;
@@ -1540,14 +1540,35 @@ const uint8_t *vmu_picture()
     return latest < 0 ? nullptr : vmu_pictures[latest];
 }
 
-void vmu_game_stop(int state)
+/* Keep a failed write in the flash buffer. Retry at tab boundaries
+ * and shutdown, never once per frame or after reloading over it. */
+int vmu_game_flush()
 {
     if (vmu_game_state == VMU_GAME_PLAYING) {
         vmu_game_dirty |= vmu_written(&vmu_machine) != 0;
-        if (vmu_game_dirty && !native_card_game_store(vmu_flash)) {
-            fprintf(stderr, "engine: the VMU game's save didn't reach the card\n");
+    }
+    if (!vmu_game_dirty) {
+        return 1;
+    }
+    int result = native_card_game_store(vmu_flash);
+
+    if (result == 0) {
+        fprintf(stderr, "engine: the VMU game's save is still pending\n");
+    } else {
+        if (result < 0) {
+            fprintf(stderr, "engine: VMU game changed, keeping the newer card data\n");
         }
         vmu_game_dirty = false;
+    }
+    return result;
+}
+
+void vmu_game_stop(int state)
+{
+    int result = vmu_game_flush();
+
+    if (state == VMU_GAME_ENDED && result <= 0) {
+        state = result ? VMU_GAME_CHANGED : VMU_GAME_RETRY;
     }
     vmu_game_state = state;
 }
@@ -1567,6 +1588,11 @@ bool vmu_game_frame(u32 keys, const circlePosition &circle, bool shown)
 
         if (vmu_flash == nullptr && (vmu_flash = static_cast<uint8_t *>(malloc(VMU_FLASH))) == nullptr) {
             vmu_game_state = VMU_GAME_MISSING;
+            return false;
+        }
+        int result = vmu_game_flush();
+        if (result <= 0) {
+            vmu_game_state = result ? VMU_GAME_CHANGED : VMU_GAME_RETRY;
             return false;
         }
         bytes = native_card_game(vmu_flash);
@@ -1630,6 +1656,12 @@ void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
 
         vmu_panel(flat, text, 4.0F, MENU_BAR_H + 30.0F, latest < 0 ? nullptr : vmu_game_screens[latest]);
         bottom_text(text, (BOTTOM_W - text_width(hint, 1)) / 2.0F, 208.0F, 1, VMU_SHELL, hint);
+        return;
+    }
+    if (state == VMU_GAME_RETRY || state == VMU_GAME_CHANGED) {
+        const char *message = state == VMU_GAME_RETRY ? "SAVE FAILED. REOPEN TAB TO RETRY."
+                                                      : "GAME CHANGED. KEPT NEWER SAVE.";
+        bottom_text(text, (BOTTOM_W - text_width(message, 1)) / 2.0F, 115.0F, 1, MENU_WHITE, message);
         return;
     }
     static const char *const missing[] = {"CHAO ADVENTURE", "", "NO VMU GAME ON THE CARD.",
@@ -3669,6 +3701,7 @@ void sa_3ds_close(sa_engine *engine)
 
     fprintf(stderr, "engine: %lu pictures, %lu draws refused\n",
             (unsigned long)b.pictures, (unsigned long)b.refused);
+    vmu_game_stop(VMU_GAME_OFF);
     close_sound(b);
     if (b.gpu) {
         for (Texture &t : b.textures) {
