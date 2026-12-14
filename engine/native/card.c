@@ -822,6 +822,42 @@ static int32_t commit(int32_t result)
     return result;
 }
 
+/* the card's mini-game, for a VMU to run (vmu.c): out takes the card's whole
+ * image, the game file's blocks laid from block 0 as a VMU runs it from its
+ * flash. it gives the game's bytes, or 0 where the card holds none */
+uint32_t native_card_game(uint8_t *out)
+{
+    uint8_t *entry;
+    uint32_t blocks, block;
+
+    if (!inserted() || !(entry = game_of(card))) {
+        return 0;
+    }
+    memcpy(out, card, sizeof card);
+    blocks = half(entry + ENTRY_BLOCKS);
+    block = half(entry + ENTRY_FIRST);
+    for (uint32_t at = 0; at < blocks && block < BLOCKS; at++) {
+        memcpy(out + at * BLOCK, card + block * BLOCK, BLOCK);
+        block = half(fat_at(card, block));
+    }
+    return blocks * BLOCK;
+}
+
+/* the mini-game's blocks back to the card from image, as native_card_game
+ * laid them, once the VMU wrote them: 1 once the card keeps them */
+int native_card_game_store(const uint8_t *image)
+{
+    uint8_t *entry;
+    char name[NAME + 1];
+
+    if (!inserted() || !(entry = game_of(card))) {
+        return 0;
+    }
+    memcpy(name, entry + ENTRY_NAME, NAME);
+    name[NAME] = 0;
+    return commit(rewrite(stage(), name, image, 0, half(entry + ENTRY_BLOCKS))) == BUD_ERR_OK;
+}
+
 /* each of the four calls below changes a copy of the card, which takes the
  * card's place once it is stored. a change the card refuses, or one store
  * can't keep, leaves the card as it was. on a mounted card the result goes to

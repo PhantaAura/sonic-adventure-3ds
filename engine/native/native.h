@@ -313,6 +313,10 @@ void native_address32(void *object, unsigned long size, int mark,
 /* the memory card's image at path, made where no file is there, which a run
  * reads and writes */
 void native_card_open(const char *path);
+/* the card's mini-game for a VMU to run, and its blocks back once it wrote
+ * them (card.c) */
+uint32_t native_card_game(uint8_t *out);
+int native_card_game_store(const uint8_t *image);
 /* the engine whose storage holds the card: play.c's, or null in a run
  * without one. card.c then reads and writes the file itself */
 extern struct sa_engine *native_card_engine;

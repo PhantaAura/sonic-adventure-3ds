@@ -33,6 +33,11 @@
 #include "runtime.h"
 #include "sa_3ds.h"
 #include "garden_view.h"
+#include "../native/vmu.h"
+
+/* the card's mini-game for the VMU GAME tab (engine/native/card.c) */
+extern "C" uint32_t native_card_game(uint8_t *out);
+extern "C" int native_card_game_store(const uint8_t *image);
 #include "font5x7.h"
 #include "sa_pc.h"
 #include "sa_sa1.h"
@@ -1205,8 +1210,8 @@ constexpr int VMU_W = 48, VMU_H = 32, VMU_BYTES = VMU_W * VMU_H / 8;
 /* each LCD pixel at 5 bottom pixels square, the screen 240 by 160, in a
  * shell 20 wider each side and 25 taller above and below */
 constexpr float VMU_DOT = 5.0F;
-constexpr float VMU_LEFT = (BOTTOM_W - VMU_W * VMU_DOT) / 2.0F;
-constexpr float VMU_TOP = 30.0F;
+constexpr float VMU_PANEL_LEFT = (BOTTOM_W - VMU_W * VMU_DOT) / 2.0F;
+constexpr float VMU_PANEL_TOP = 30.0F;
 /* RGBA bytes, as Corner.color holds them: the shell a clear blue, the LCD's
  * ground a grey green and its pixels a dark green */
 constexpr uint32_t VMU_SHELL = 0xffd8a070;  /* 70 a0 d8 */
@@ -1258,10 +1263,8 @@ void bottom_quad(std::vector<Corner> &out, float x0, float y0, float x1, float y
 /* the VMU at dot bottom pixels a pixel, its screen's top at top, centred
  * across: its shell, its screen's ground, and a rectangle for each run of
  * lit pixels in a row */
-void vmu_rects(std::vector<Corner> &flat, float dot, float top)
+void vmu_rects(std::vector<Corner> &flat, float dot, float top, const uint8_t *picture)
 {
-    int latest = vmu_latest;
-    const uint8_t *picture = latest < 0 ? nullptr : vmu_pictures[latest];
     float left = (BOTTOM_W - VMU_W * dot) / 2.0F;
     float pad = dot * 4.0F;
 
@@ -1470,6 +1473,126 @@ void chao_page(std::vector<Corner> &flat, std::vector<Corner> &text, const sa1_g
     bottom_text(text, 12.0F, 220.0F, 1, MENU_WHITE, line);
 }
 
+/* the VMU's mini-game on the VMU GAME tab: the card's game (Chao Adventure,
+ * as the gardens' VMS station writes it with its Chao) running on vmu.c's
+ * machine. the game's thread runs it in sa_input_sample, where the 3DS's
+ * buttons go to it while it plays, and hands its screen over as the VMU's
+ * pictures. what the game writes goes back to the card as the tab closes */
+enum { VMU_GAME_OFF, VMU_GAME_PLAYING, VMU_GAME_MISSING, VMU_GAME_ENDED };
+struct vmu vmu_machine;
+uint8_t *vmu_flash;
+volatile int vmu_game_state = VMU_GAME_OFF;
+bool vmu_game_dirty;
+uint64_t vmu_game_tick;
+uint8_t vmu_game_screens[2][VMU_BYTES];
+volatile int vmu_game_latest = -1;
+
+const uint8_t *vmu_picture()
+{
+    int latest = vmu_latest;
+
+    return latest < 0 ? nullptr : vmu_pictures[latest];
+}
+
+void vmu_game_stop(int state)
+{
+    if (vmu_game_state == VMU_GAME_PLAYING) {
+        vmu_game_dirty |= vmu_written(&vmu_machine) != 0;
+        if (vmu_game_dirty && !native_card_game_store(vmu_flash)) {
+            fprintf(stderr, "engine: the VMU game's save didn't reach the card\n");
+        }
+        vmu_game_dirty = false;
+    }
+    vmu_game_state = state;
+}
+
+/* a frame of the VMU game where its tab shows in a garden, from keys: it
+ * returns whether the game took the buttons */
+bool vmu_game_frame(u32 keys, const circlePosition &circle, bool shown)
+{
+    if (!shown) {
+        if (vmu_game_state != VMU_GAME_OFF) {
+            vmu_game_stop(VMU_GAME_OFF);
+        }
+        return false;
+    }
+    if (vmu_game_state == VMU_GAME_OFF) {
+        uint32_t bytes;
+
+        if (vmu_flash == nullptr && (vmu_flash = static_cast<uint8_t *>(malloc(VMU_FLASH))) == nullptr) {
+            vmu_game_state = VMU_GAME_MISSING;
+            return false;
+        }
+        bytes = native_card_game(vmu_flash);
+        if (bytes == 0) {
+            vmu_game_state = VMU_GAME_MISSING;
+            return false;
+        }
+        vmu_reset(&vmu_machine, vmu_flash, bytes);
+        vmu_game_tick = svcGetSystemTick();
+        vmu_game_state = VMU_GAME_PLAYING;
+    }
+    if (vmu_game_state != VMU_GAME_PLAYING) {
+        return false;
+    }
+    uint8_t held = 0;
+    bool up = (keys & KEY_DUP) || circle.dy > 60, down = (keys & KEY_DDOWN) || circle.dy < -60;
+    bool left = (keys & KEY_DLEFT) || circle.dx < -60, right = (keys & KEY_DRIGHT) || circle.dx > 60;
+
+    held |= up ? VMU_UP : 0;
+    held |= down ? VMU_DOWN : 0;
+    held |= left ? VMU_LEFT : 0;
+    held |= right ? VMU_RIGHT : 0;
+    held |= keys & KEY_A ? VMU_A : 0;
+    held |= keys & KEY_B ? VMU_B : 0;
+    held |= keys & KEY_SELECT ? VMU_MODE : 0;
+    vmu_buttons(&vmu_machine, held);
+    uint64_t now = svcGetSystemTick();
+    double seconds = (double)(now - vmu_game_tick) / SYSCLOCK_ARM11;
+
+    vmu_game_tick = now;
+    vmu_run(&vmu_machine, seconds > 0.1 ? 0.1 : seconds);
+    vmu_game_dirty |= vmu_written(&vmu_machine) != 0;
+    int next = vmu_game_latest == 0 ? 1 : 0;
+
+    vmu_screen(&vmu_machine, vmu_game_screens[next]);
+    __sync_synchronize();
+    vmu_game_latest = next;
+    if (vmu_machine.quit) {
+        vmu_game_stop(VMU_GAME_ENDED);
+    }
+    return true;
+}
+
+void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
+{
+    int state = vmu_game_state;
+
+    if (state == VMU_GAME_PLAYING) {
+        int latest = vmu_game_latest;
+        static const char *hint = "D-PAD, A, B   SELECT: MODE";
+
+        vmu_rects(flat, 4.0F, MENU_BAR_H + 30.0F, latest < 0 ? nullptr : vmu_game_screens[latest]);
+        bottom_text(text, (BOTTOM_W - text_width(hint, 1)) / 2.0F, 224.0F, 1, MENU_GOLD, hint);
+        return;
+    }
+    static const char *const missing[] = {"CHAO ADVENTURE", "", "NO VMU GAME ON THE CARD.",
+                                          "PUT A CHAO IN THE VMS", "STATION TO SEND IT TO", "THE VMU, THEN COME BACK."};
+    static const char *const ended[] = {"CHAO ADVENTURE", "", "THE VMU GAME ENDED.",
+                                        "OPEN THIS TAB AGAIN", "TO PLAY ON."};
+    static const char *const loading[] = {"CHAO ADVENTURE", "", "STARTING..."};
+    const char *const *lines = state == VMU_GAME_MISSING ? missing : state == VMU_GAME_ENDED ? ended : loading;
+    size_t count = state == VMU_GAME_MISSING ? sizeof missing / sizeof *missing
+                 : state == VMU_GAME_ENDED ? sizeof ended / sizeof *ended : sizeof loading / sizeof *loading;
+
+    for (size_t i = 0; i < count; i++) {
+        int scale = i == 0 ? 2 : 1;
+
+        bottom_text(text, (BOTTOM_W - text_width(lines[i], scale)) / 2.0F, 60.0F + i * 18.0F, scale,
+                    i == 0 ? MENU_GOLD : MENU_WHITE, lines[i]);
+    }
+}
+
 /* the bottom screen in a garden: a bar of three tabs, and under it the VMU,
  * the Chao page or the adventure's. elsewhere the VMU alone */
 void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
@@ -1477,7 +1600,7 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
     const sa1_garden_view *view = garden_now();
 
     if (view == nullptr) {
-        vmu_rects(flat, VMU_DOT, VMU_TOP);
+        vmu_rects(flat, VMU_DOT, VMU_PANEL_TOP, vmu_picture());
         return;
     }
     static const char *const tab_names[TABS] = {"VMU", "CHAO", "VMU GAME"};
@@ -1494,20 +1617,11 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
                     i == tab ? MENU_WHITE : MENU_GOLD, tab_names[i]);
     }
     if (tab == TAB_VMU) {
-        vmu_rects(flat, 4.0F, MENU_BAR_H + 36.0F);
+        vmu_rects(flat, 4.0F, MENU_BAR_H + 36.0F, vmu_picture());
     } else if (tab == TAB_CHAO) {
         chao_page(flat, text, *view);
     } else {
-        static const char *const lines[] = {"CHAO ADVENTURE", "", "PUT A CHAO IN THE VMS",
-                                            "STATION TO TAKE IT", "ON AN ADVENTURE.", "",
-                                            "COMING SOON"};
-
-        for (size_t i = 0; i < sizeof lines / sizeof *lines; i++) {
-            int scale = i == 0 ? 2 : 1;
-
-            bottom_text(text, (BOTTOM_W - text_width(lines[i], scale)) / 2.0F,
-                        60.0F + i * 18.0F, scale, i == 0 ? MENU_GOLD : MENU_WHITE, lines[i]);
-        }
+        vmu_game_page(flat, text);
     }
 }
 
@@ -2046,6 +2160,13 @@ sa_result sa_input_sample(sa_engine *engine, uint32_t port, sa_pad *pad)
         bottom_tap(touch.px, touch.py);
     }
     hidCircleRead(&circle);
+    /* the VMU game takes the buttons while its tab shows in a garden, and
+     * the game the pad's neutral */
+    if (vmu_game_frame(keys, circle, !sa3ds_hud_bottom && garden_now() != nullptr &&
+                                         garden_tab == TAB_ADVENTURE)) {
+        keys = 0;
+        circle.dx = circle.dy = 0;
+    }
     held |= keys & KEY_A ? PAD_A : 0;
     held |= keys & KEY_B ? PAD_B : 0;
     held |= keys & KEY_X ? PAD_X : 0;
