@@ -10,8 +10,8 @@
  * PowerVR sorts translucent fragments per pixel, which the PICA200 can't:
  * the scene sorts the blend list by triangle instead.
  *
- * the picture is the game's 640 by 480, squeezed onto the top screen's 400
- * by 240. the game draws 16:9 there, which is near the screen's 5:3 */
+ * the picture is the game's 640 by 480, projected onto the top screen's 400
+ * by 240. The 3DS build sets the wide window to the screen’s 5:3 */
 #include <errno.h>
 #include <malloc.h>
 #include <math.h>
@@ -1212,11 +1212,29 @@ constexpr int VMU_W = 48, VMU_H = 32, VMU_BYTES = VMU_W * VMU_H / 8;
 constexpr float VMU_DOT = 5.0F;
 constexpr float VMU_PANEL_LEFT = (BOTTOM_W - VMU_W * VMU_DOT) / 2.0F;
 constexpr float VMU_PANEL_TOP = 30.0F;
-/* RGBA bytes, as Corner.color holds them: the shell a clear blue, the LCD's
- * ground a grey green and its pixels a dark green */
-constexpr uint32_t VMU_SHELL = 0xffd8a070;  /* 70 a0 d8 */
-constexpr uint32_t VMU_GROUND = 0xff9cc4b0; /* b0 c4 9c */
-constexpr uint32_t VMU_INK = 0xff283428;    /* 28 34 28 */
+/* Packed RGBA. Approximate the reflective LCD in daylight. */
+constexpr uint32_t VMU_SHELL = 0xffd5dcde;
+constexpr uint32_t VMU_GROUND = 0xffb6c7a8;
+constexpr uint32_t VMU_INK = 0xff452638;
+/* Presentation only. The VMU's original 1-bit image stays intact. */
+constexpr const char *VMU_PREF = "sdmc:/sa3ds/vmu-display.txt";
+std::atomic<bool> vmu_digital{false};
+
+void toggle_vmu_display()
+{
+    bool digital = !vmu_digital.load();
+
+    vmu_digital.store(digital);
+    if (FILE *file = fopen(VMU_PREF, "wb")) {
+        int written = fputs(digital ? "digital" : "lcd", file);
+
+        if (fclose(file) == 0 && written >= 0) {
+            return;
+        }
+    }
+    fprintf(stderr, "sa3ds: VMU display changed for this session only\n");
+}
+
 uint8_t vmu_pictures[2][VMU_BYTES];
 volatile int vmu_latest = -1;
 
@@ -1263,14 +1281,24 @@ void bottom_quad(std::vector<Corner> &out, float x0, float y0, float x1, float y
 /* the VMU at dot bottom pixels a pixel, its screen's top at top, centred
  * across: its shell, its screen's ground, and a rectangle for each run of
  * lit pixels in a row */
-void vmu_rects(std::vector<Corner> &flat, float dot, float top, const uint8_t *picture)
+void vmu_rects(std::vector<Corner> &flat, float dot, float top, const uint8_t *picture, bool digital)
 {
     float left = (BOTTOM_W - VMU_W * dot) / 2.0F;
+    float right = left + VMU_W * dot, bottom = top + VMU_H * dot;
     float pad = dot * 4.0F;
 
-    bottom_quad(flat, left - pad, top - pad, left + VMU_W * dot + pad, top + VMU_H * dot + pad,
-                VMU_SHELL);
-    bottom_quad(flat, left, top, left + VMU_W * dot, top + VMU_H * dot, VMU_GROUND);
+    /* Keep the LCD at integral scale, with the lip outside the active picture. */
+    auto frame = [&](float margin, float offset, uint32_t color) {
+        bottom_quad(flat, left - margin, top - margin + offset,
+                    right + margin, bottom + margin + offset, color);
+    };
+    frame(pad, 2, 0xff838588);
+    frame(pad, 0, VMU_SHELL);
+    frame(9, 1, 0xffefefee);
+    frame(9, 0, 0xff747170);
+    frame(7, 0, 0xff433e3c);
+    frame(5, 1, digital ? 0xffeeeeee : 0xff899980);
+    frame(4, 2, digital ? 0xffffffff : VMU_GROUND);
     for (int y = 0; picture && y < VMU_H; y++) {
         for (int x = 0; x < VMU_W;) {
             if (!(picture[(y * VMU_W + x) / 8] >> (7 - x % 8) & 1)) {
@@ -1283,7 +1311,7 @@ void vmu_rects(std::vector<Corner> &flat, float dot, float top, const uint8_t *p
                 run++;
             }
             bottom_quad(flat, left + x * dot, top + y * dot, left + run * dot,
-                        top + (y + 1) * dot, VMU_INK);
+                        top + (y + 1) * dot, digital ? 0xff000000 : VMU_INK);
             x = run;
         }
     }
@@ -1383,13 +1411,13 @@ float text_width(const char *s, int scale)
 }
 
 /* RGBA bytes, as Corner.color holds them */
-constexpr uint32_t MENU_BAR = 0xff4a2810;     /* 10 28 4a */
-constexpr uint32_t MENU_TAB = 0xff703c1c;     /* 1c 3c 70 */
-constexpr uint32_t MENU_TAB_ON = 0xffd06f2d;  /* 2d 6f d0 */
+constexpr uint32_t MENU_BAR = 0xff4b4645;
+constexpr uint32_t MENU_TAB = 0xff373133;
+constexpr uint32_t MENU_TAB_ON = VMU_SHELL;
 constexpr uint32_t MENU_WHITE = 0xffffffff;
 constexpr uint32_t MENU_GOLD = 0xff20d0f5;    /* f5 d0 20 */
 constexpr uint32_t MENU_TRACK = 0xff483020;   /* 20 30 48 */
-constexpr uint32_t MENU_GROUND = 0xff2a1608;  /* 08 16 2a */
+constexpr uint32_t MENU_GROUND = 0xff252222;
 constexpr float MENU_BAR_H = 28.0F;
 /* the Chao page's arrows, which a tap within takes */
 constexpr float ARROW_Y0 = 34.0F, ARROW_Y1 = 60.0F, ARROW_W = 40.0F;
@@ -1564,6 +1592,16 @@ bool vmu_game_frame(u32 keys, const circlePosition &circle, bool shown)
     return true;
 }
 
+void vmu_panel(std::vector<Corner> &flat, std::vector<Corner> &text, float dot, float top,
+               const uint8_t *picture)
+{
+    bool digital = vmu_digital.load();
+    const char *label = digital ? "DIGITAL   TAP SCREEN FOR LCD" : "LCD   TAP SCREEN FOR DIGITAL";
+
+    vmu_rects(flat, dot, top, picture, digital);
+    bottom_text(text, (BOTTOM_W - text_width(label, 1)) / 2.0F, 222, 1, MENU_WHITE, label);
+}
+
 void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
 {
     int state = vmu_game_state;
@@ -1572,8 +1610,8 @@ void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
         int latest = vmu_game_latest;
         static const char *hint = "D-PAD, A, B   SELECT: MODE";
 
-        vmu_rects(flat, 4.0F, MENU_BAR_H + 30.0F, latest < 0 ? nullptr : vmu_game_screens[latest]);
-        bottom_text(text, (BOTTOM_W - text_width(hint, 1)) / 2.0F, 224.0F, 1, MENU_GOLD, hint);
+        vmu_panel(flat, text, 4.0F, MENU_BAR_H + 30.0F, latest < 0 ? nullptr : vmu_game_screens[latest]);
+        bottom_text(text, (BOTTOM_W - text_width(hint, 1)) / 2.0F, 208.0F, 1, VMU_SHELL, hint);
         return;
     }
     static const char *const missing[] = {"CHAO ADVENTURE", "", "NO VMU GAME ON THE CARD.",
@@ -1600,7 +1638,7 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
     const sa1_garden_view *view = garden_now();
 
     if (view == nullptr) {
-        vmu_rects(flat, VMU_DOT, VMU_PANEL_TOP, vmu_picture());
+        vmu_panel(flat, text, VMU_DOT, VMU_PANEL_TOP, vmu_picture());
         return;
     }
     static const char *const tab_names[TABS] = {"VMU", "CHAO", "VMU GAME"};
@@ -1614,10 +1652,10 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
 
         bottom_quad(flat, x0, 2.0F, x1, MENU_BAR_H - 2.0F, i == tab ? MENU_TAB_ON : MENU_TAB);
         bottom_text(text, (x0 + x1 - text_width(tab_names[i], 2)) / 2.0F, 7.0F, 2,
-                    i == tab ? MENU_WHITE : MENU_GOLD, tab_names[i]);
+                    i == tab ? VMU_INK : VMU_SHELL, tab_names[i]);
     }
     if (tab == TAB_VMU) {
-        vmu_rects(flat, 4.0F, MENU_BAR_H + 36.0F, vmu_picture());
+        vmu_panel(flat, text, 4.0F, MENU_BAR_H + 36.0F, vmu_picture());
     } else if (tab == TAB_CHAO) {
         chao_page(flat, text, *view);
     } else {
@@ -1631,6 +1669,19 @@ void bottom_tap(int x, int y)
 {
     const sa1_garden_view *view = garden_now();
 
+    if (sa3ds_hud_bottom || !native_vmu_show_on()) {
+        return;
+    }
+    if (!view || garden_tab == TAB_VMU ||
+        (garden_tab == TAB_ADVENTURE && vmu_game_state == VMU_GAME_PLAYING)) {
+        int half = view ? VMU_W * 2 + 16 : (int)(VMU_W * VMU_DOT / 2) + 20;
+        int first = !view ? 10 : garden_tab == TAB_VMU ? 48 : 42;
+
+        if (x >= BOTTOM_W / 2 - half && x < BOTTOM_W / 2 + half && y >= first && y < 236) {
+            toggle_vmu_display();
+            return;
+        }
+    }
     if (view == nullptr) {
         return;
     }
@@ -2016,6 +2067,10 @@ sa_result sa::backend_create(sa_engine &engine)
                                        GPU_RB_DEPTH24_STENCIL8);
     C3D_RenderTargetSetOutput(b->bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_FLAGS);
     /* the garden menu's letters (bottom_text) */
+    if (FILE *file = fopen(VMU_PREF, "rb")) {
+        vmu_digital.store(fgetc(file) == 'd');
+        fclose(file);
+    }
     make_font();
     b->shader_dvlb = DVLB_ParseFile((u32 *)draw_v_shbin, draw_v_shbin_size);
     shaderProgramInit(&b->program);

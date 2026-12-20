@@ -92,6 +92,24 @@ there, and else the SD card's `sa3ds/disc/`, as the `.3dsx` does.
 
 ## Running it
 
+The 3DS wide projection uses the top screen's 5:3 aspect. For a 640 by
+480 source projected to 400 by 240, the horizontal scale is 0.8, so each
+axis maps to half a physical pixel per source pixel. The same scale drives
+visibility tests. The demo and recording rules still select the 4:3 window.
+
+To add English, put a US disc descriptor and its tracks under `orig-us/`
+and run `make us`. The importer accepts a CUE or a GDI with a raw 2352-byte
+data track starting at sector 45000 and offset zero. Copy `build/us/` to
+`sa3ds/us/` for SD builds. The CIA build includes it beside the disc.
+English voices and text default on with these files. Unmatched lines keep
+the original audio or text. New VMU game transfers use the English
+`SAMP_LCD.PRS` when available. An existing VMU game keeps its language.
+
+Tap the VMU display to switch between the tinted LCD and black-and-white
+Digital palettes. The choice lives in `sa3ds/vmu-display.txt`, separately
+from the memory card. In VMU GAME, press A+B to start Chao Adventure and
+hold SELECT for MODE to save and exit.
+
 The SD card holds:
 
 | Path | What |
@@ -107,6 +125,8 @@ The SD card holds:
 
 | Line | Does |
 |---|---|
+| `voices japanese` | use the original voices even with the US files present |
+| `text japanese` | use the original text and VMU program for new transfers |
 | `stage N` and `act N` | begin that act as the opening ends, as the PC's `make play` does (`stage 1` `act 0` is Emerald Coast) |
 | `keys PATH` | play a script of keys, as the PC's `--keys` does |
 | `keyclock frames` | time the script of keys by the game's frames (each counts its interval's vsyncs) in place of the vsyncs as they pass, so a frame that runs late, as on an Old 3DS or while a screenshot writes, moves no later line. Scripts recorded under one clock replay only under the same clock. Under Azahar, runs with the same settings replay bit for bit (Sonic's position matched over 1,300 frames in four Emerald Coast runs) when nothing writes to the SD card during play. A screenshot or other file write mid-run, or Azahar's Old 3DS mode in place of the New, can change one float result by its last bit, and the paths then part (the Old 3DS run of `ec1_route.keys` ends beside the hotel, the New 3DS run on the second beach). A trace of every game function's entry and exit found the first such result in `_in_atans`, under `pad_read_sticks`: the same operands and the same FPSCR gave a different quotient, so the difference lies in the emulation, not the game's state. Take benchmark screenshots only at the end of a run, and compare timings within one emulated model |

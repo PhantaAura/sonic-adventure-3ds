@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """the US release's English voices and text, for the PC and 3DS games: reads
-the US disc's .cue and its tracks, and writes, under OUT, SONICADV/EVENT_ADX_US.AFS
+the US disc's .cue or .gdi and its tracks, and writes, under OUT, SONICADV/EVENT_ADX_US.AFS
 as the disc holds it, SONICADV/VOICE_US.MAP, which takes each voice of the
 Japanese disc's EVENT_ADX.AFS to its place in the US archive, and under
-OUT/english/SONICADV/ the English message files, by the Japanese disc's names,
+OUT/english/SONICADV/ the English message files and Chao Adventure for new VMU transfers,
 and OUT/TEXT_EN.BIN, the English line of each Japanese line the game's code
 holds
 
@@ -46,7 +46,7 @@ pair it alike. a line's leading \a or \t, which says how the game lays it
 out, is in neither: the game's own stays. the English takes no byte of 0x80
 or more, which the game's font reads as the first of two
 
-usage: usdisc.py US.cue JAPANESE_DISC OUT"""
+usage: usdisc.py US.cue|US.gdi JAPANESE_DISC OUT"""
 import collections
 import hashlib
 import os
@@ -101,6 +101,13 @@ def high_track(cue):
     track after the audio track that a GD-ROM's .cue sets between the two
     areas. a .cue gives no sectors, so it lies at HIGH"""
     folder = os.path.dirname(cue)
+    if cue.lower().endswith(".gdi"):
+        with open(cue, encoding="utf-8-sig") as descriptor:
+            for line in descriptor:
+                m = re.fullmatch(r'\d+\s+45000\s+4\s+2352\s+("[^"]+"|\S+)\s+0', line.strip())
+                if m:
+                    return Track(os.path.join(folder, m[1].strip('"')), HIGH)
+        sys.exit(f"{cue}: expected a raw 2352-byte data track at sector 45000 with offset 0")
     current, tracks = None, []
     for line in open(cue, encoding="latin1"):
         m = re.match(r'\s*FILE\s+"(.*)"', line)
@@ -154,6 +161,8 @@ class Disc:
         while size > 0:
             index, within = divmod(offset, 2048)
             chunk = self.track.sector(lba + index)[within:within + size]
+            if not chunk:
+                sys.exit(f"{name}: short disc read at byte {offset}")
             out += chunk
             offset += len(chunk)
             size -= len(chunk)
@@ -310,6 +319,23 @@ def prs(data):
         start = len(out) + offset
         for k in range(size):
             out.append(out[start + k])
+
+
+def chao_adventure(disc, out):
+    """The US disc uses the unsuffixed program for English. The garden
+    writes blocks 24 and 25 into the image, so check the layout first.
+    Leave installed VMU games alone, including any saved Chao."""
+    name = "SONICADV/SAMP_LCD.PRS"
+    if name not in disc.files:
+        return False
+    program = prs(disc.read(name, 0, disc.files[name][1]))
+    if (len(program) != 128 * 512 or program[0x1e0:0x1ec] != b"CHAO ACCEPT\0"
+            or struct.unpack_from("<H", program, 0x1ec)[0] != 24 * 512):
+        sys.exit(f"{name}: incompatible VMU layout")
+    path = os.path.join(out, "english", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    disc.copy(name, path)
+    return True
 
 
 def bare(line):
@@ -522,6 +548,8 @@ def main():
     os.replace(path + ".tmp", path)
     exact = sum(1 for i, j in enumerate(found) if j != NONE and japanese[i][0] == us[j][0])
     near = sum(1 for j in found if j != NONE) - exact
+    if chao_adventure(disc, out):
+        print("usdisc: English Chao Adventure for new VMU transfers")
     written = messages(disc, out)
     print(f"usdisc: {written} message files in English")
     lines, placed = code_text(disc, japanese_disc, out)
