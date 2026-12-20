@@ -1340,7 +1340,7 @@ void vmu_rects(std::vector<Corner> &flat, float dot, float top, const uint8_t *p
  * pictures. a tap picks the tab and the Chao (sa_input_sample) */
 sa1_garden_view garden_views[2];
 volatile int garden_latest = -1;
-enum { TAB_VMU, TAB_CHAO, TAB_ADVENTURE, TABS };
+enum { TAB_VMU, TAB_CHAO, TAB_ADVENTURE, TAB_SHOP, TABS };
 volatile int garden_tab = TAB_VMU, garden_pick = 0;
 /* settings.txt's "gardentab N": the tab a garden's menu starts on */
 extern "C" void sa3ds_garden_tab(int tab)
@@ -1429,13 +1429,13 @@ float text_width(const char *s, int scale)
 }
 
 /* RGBA bytes, as Corner.color holds them */
-constexpr uint32_t MENU_BAR = 0xff4b4645;
-constexpr uint32_t MENU_TAB = 0xff373133;
-constexpr uint32_t MENU_TAB_ON = VMU_SHELL;
+constexpr uint32_t MENU_BAR = 0xff771c06;
+constexpr uint32_t MENU_TAB = 0xff96391a;
+constexpr uint32_t MENU_TAB_ON = 0xff30dfff;
 constexpr uint32_t MENU_WHITE = 0xffffffff;
 constexpr uint32_t MENU_GOLD = 0xff20d0f5;    /* f5 d0 20 */
 constexpr uint32_t MENU_TRACK = 0xff483020;   /* 20 30 48 */
-constexpr uint32_t MENU_GROUND = 0xff252222;
+constexpr uint32_t MENU_GROUND = 0xff581803;
 constexpr float MENU_BAR_H = 28.0F;
 /* the Chao page's arrows, which a tap within takes */
 constexpr float ARROW_Y0 = 34.0F, ARROW_Y1 = 60.0F, ARROW_W = 40.0F;
@@ -1651,21 +1651,206 @@ void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
 
 /* the bottom screen in a garden: a bar of three tabs, and under it the VMU,
  * the Chao page or the adventure's. Elsewhere show the touch controls. */
+// Wallet is separate from the Dreamcast card. Alternate slots so a failed
+// write cannot destroy the last successful balance.
+static std::atomic<int> balance{0}, selected{-1}, feedback{0};
+static int request = -1;
+static bool shopOpen;
+static std::atomic<bool> nearby{false};
+static unsigned serial;
+static const char *const wallets[] = {"sdmc:/sa3ds/rings0.dat", "sdmc:/sa3ds/rings1.dat"};
+struct Wallet { unsigned version, rings, check; };
+static void market_load()
+{
+    for (int i=0; i<2; ++i) {
+        if (FILE *file = fopen(wallets[i], "rb")) {
+            Wallet w;
+            if (fread(&w,sizeof w,1,file)==1 && w.rings<=999999 && w.version>serial &&
+                (w.version&1)==unsigned(i) && w.check==(0x52494e47U ^ w.version ^ w.rings)) {
+                serial=w.version;
+                balance.store(w.rings);
+            }
+            fclose(file);
+        }
+    }
+}
+static bool deposit(int change)
+{
+    int next = balance.load()+change;
+    if (next<0 || next>999999) return false;
+    Wallet w = {serial+1, unsigned(next), 0};
+    w.check=0x52494e47U ^ w.version ^ w.rings;
+    FILE *file=fopen(wallets[w.version&1],"wb");
+    if (!file) return false;
+    bool ok=fwrite(&w,sizeof w,1,file)==1;
+    if (fclose(file)!=0 || !ok) return false;
+    serial=w.version;
+    balance.store(next);
+    return true;
+}
+extern "C" void market_credit(int rings)
+{
+    if (rings>0 && !deposit(rings)) fprintf(stderr,"Market: could not bank rings\n");
+}
+static std::atomic<bool> buying{false};
+static std::atomic<int> cursor{0};
+static int speech;
+extern "C" void market_result(int code)
+{
+    feedback.store(code);
+    speech=code;
+}
+static const int prices[] = {10, 20, 100, -5, -100};
+extern "C" int market_pay(int item)
+{
+    if (item<0 || item>4) return 0;
+    if (balance.load()<prices[item]) { market_result(2); return 0; }
+    if (!deposit(-prices[item])) { market_result(5); return 0; }
+    market_result(item==3 ? 6 : 1);
+    return 1;
+}
+static void market_reset()
+{
+    cursor=0;
+    buying=false;
+    selected=-1;
+    feedback=0;
+    request=-1;
+}
+static bool canSell;
+extern "C" int market_poll(int nearShop, int hasFruit)
+{
+    canSell = hasFruit;
+    nearby.store(nearShop!=0);
+    bool open=nearShop && garden_tab==TAB_SHOP;
+    int result = open && shopOpen ? request : -1;
+    if (!open || !shopOpen) {
+        market_reset();
+        speech=open ? 7 : 0;
+    }
+    request=-1;
+    shopOpen=open;
+    return result;
+}
+extern "C" int market_speech()
+{
+    int code=speech;
+    speech=0;
+    return code;
+}
+static void market_choose(int row)
+{
+    if (!nearby || row<0 || row>2 || selected>=0) return;
+    cursor=row;
+    feedback=0;
+    if (buying) {
+        selected=row;
+        speech=8+row;
+    } else if (row==0) {
+        buying=true;
+        speech=11;
+    } else if (row==1) {
+        if (!canSell) { market_result(4); return; }
+        selected=3;
+        speech=12;
+    } else {
+        garden_tab=TAB_VMU;
+        speech=13;
+    }
+}
+static void market_back()
+{
+    if (selected>=0) { selected=-1; speech=14; }
+    else if (buying) { market_reset(); speech=15; }
+    else { garden_tab=TAB_VMU; speech=13; }
+}
+static void market_confirm()
+{
+    if (nearby && selected>=0) {
+        request=selected;
+        selected=-1;
+    }
+}
+static void shop_tap(int x,int y)
+{
+    if (!nearby) return;
+    if (selected>=0) {
+        if (y>=192 && y<=234 && x>=12 && x<308) {
+            if (x<160) market_back(); else market_confirm();
+        }
+    } else if (x>=12 && x<308 && y>=66 && y<186)
+        market_choose((y-66)/40);
+    else if (y>=192 && y<=234) market_back();
+}
+static void shop_page(std::vector<Corner> &flat, std::vector<Corner> &text)
+{
+    const char *const items[]={"GARDEN FRUIT","SPECIAL FRUIT","CHAO EGG","HELD FRUIT"};
+    const char *const menu[]={"BUY ITEM(S)","SELL ITEM(S)","LEAVE STORE"};
+    const char *const replies[]={"WHAT CAN I DO FOR YOU?","THANKS!","YOU NEED MORE RINGS.",
+        "YOU HAVE TOO MANY ITEMS IN THE GARDEN.","YOU DON'T HAVE ANYTHING TO SELL.",
+        "CHECK SD CARD OR WALLET LIMIT","THANKS!"};
+    char buf[48];
+    int pick=selected.load();
+    bottom_text(text,14,40,2,MENU_WHITE,"BLACK MARKET");
+    snprintf(buf,sizeof buf,"%d RINGS",balance.load());
+    bottom_text(text,306-text_width(buf,1),45,1,MENU_GOLD,buf);
+    if(pick>=0) {
+        bottom_quad(flat,12,75,308,174,0xff96391a);
+        bottom_text(text,28,90,2,MENU_WHITE,items[pick]);
+        snprintf(buf,sizeof buf,pick==3?"I WILL BUY IT FOR %d RINGS.":"IT WILL COST %d RINGS.",
+                 pick==3?-prices[pick]:prices[pick]);
+        bottom_text(text,28,122,1,MENU_GOLD,buf);
+        bottom_text(text,28,146,1,MENU_WHITE,pick==3?"DO YOU WANT TO SELL THAT ITEM?":"DO YOU WANT TO BUY IT?");
+        bottom_quad(flat,12,192,156,234,0xff923c22);
+        bottom_quad(flat,164,192,308,234,MENU_GOLD);
+        bottom_text(text,31,206,2,MENU_WHITE,"B CANCEL");
+        bottom_text(text,202,206,2,0xff461502,pick==3?"A SELL":"A BUY");
+        return;
+    }
+    for(int i=0;i<3;i++) {
+        int y=66+i*40;
+        bottom_quad(flat,12,y,308,y+36,i==cursor ? MENU_GOLD : 0xff96391a);
+        uint32_t c=i==cursor ? 0xff461502 : MENU_WHITE;
+        bottom_text(text,24,y+11,2,c,buying ? items[i] : menu[i]);
+        if (buying) {
+            snprintf(buf,sizeof buf,"%d",prices[i]);
+            bottom_text(text,296-text_width(buf,2),y+11,2,c,buf);
+        }
+    }
+    const char *msg=!nearby ? "VISIT THE CHAO BY THE ENTRANCE" :
+        buying && !feedback ? "THERE ARE A LOT OF GOOD ITEMS!" : replies[feedback.load()];
+    bottom_text(text,(320-text_width(msg,1))/2,195,1,MENU_WHITE,msg);
+    bottom_text(text,70,218,1,MENU_GOLD,"D-PAD MOVE   A SELECT   B BACK");
+}
 void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
 {
     const sa1_garden_view *view = garden_now();
 
     if (view == nullptr) {
         // A quiet surface for swiping. No VMU or garden buttons in stages.
-        constexpr uint32_t navy = 0xff38180a, blue = 0xff663113;
+        constexpr uint32_t navy = 0xff690f02, blue = 0xffa43408;
         constexpr uint32_t cyan = 0xffffcf61;
         bottom_quad(flat, 0, 0, 320, 240, navy);
         if (!orbit.enabled) return;
         auto label = [&](const char *str, int y, int scale, uint32_t color) {
             bottom_text(text, (320-text_width(str, scale))/2.0F, y, scale, color, str);
         };
-        label("CAMERA", 16, 2, MENU_WHITE);
-        bottom_quad(flat, 16, 44, 304, 172, blue);
+        // Swept blue bands and a gold underline echo the title menu.
+        for (int i=0; i<16; ++i)
+            bottom_quad(flat,0,i*15,320,i*15+15,0xffdc530e - i*0x00070200);
+        for (int i=0; i<6; ++i) {
+            int x=5*i;
+            bottom_quad(flat,48+x,8+i*5,282-x,13+i*5,navy);
+        }
+        bottom_quad(flat,96,36,224,38,MENU_GOLD);
+        bottom_text(text,125,17,2,navy,"CAMERA");
+        label("CAMERA", 15, 2, MENU_WHITE);
+        bottom_quad(flat,14,49,306,170,MENU_WHITE);
+        bottom_quad(flat,16,51,304,168,blue);
+        for (int i=0; i<4; ++i) {
+            bottom_quad(flat,20,55+i*3,42-i*5,57+i*3,cyan);
+            bottom_quad(flat,278+i*5,162-i*3,300,164-i*3,cyan);
+        }
         for (int side : {-1, 1}) {
             for (int i = 0; i < 6; ++i) {
                 int x = 159 + side * (58 - 2*i);
@@ -1676,12 +1861,15 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
                 }
             }
         }
+        bottom_text(text,132,103,2,navy,"SWIPE");
         label("SWIPE", 101, 2, MENU_WHITE);
+        bottom_quad(flat,0,181,320,228,navy);
+        bottom_quad(flat,0,181,320,183,MENU_GOLD);
         label("L + SWIPE UP / DOWN   ZOOM", 189, 1, MENU_GOLD);
         label("DOUBLE TAP   RECENTER", 211, 1, MENU_WHITE);
         return;
     }
-    static const char *const tab_names[TABS] = {"VMU", "CHAO", "VMU GAME"};
+    static const char *const tab_names[TABS] = {"VMU", "CHAO", "GAME", "SHOP"};
     int tab = garden_tab;
     float width = (float)BOTTOM_W / TABS;
 
@@ -1698,6 +1886,8 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
         vmu_panel(flat, text, 4.0F, MENU_BAR_H + 36.0F, vmu_picture());
     } else if (tab == TAB_CHAO) {
         chao_page(flat, text, *view);
+    } else if (tab == TAB_SHOP) {
+        shop_page(flat, text);
     } else {
         vmu_game_page(flat, text);
     }
@@ -1724,10 +1914,13 @@ void bottom_tap(int x, int y)
     }
     if (y < MENU_BAR_H) {
         int tab = x * TABS / BOTTOM_W;
+        selected.store(-1);
+        request = -1;
 
         garden_tab = tab < 0 ? 0 : tab >= TABS ? TABS - 1 : tab;
         return;
     }
+    if (garden_tab == TAB_SHOP) { shop_tap(x,y); return; }
     if (garden_tab == TAB_CHAO && view->count > 0 && y >= ARROW_Y0 - 6.0F &&
         y <= ARROW_Y1 + 6.0F) {
         int count = view->count;
@@ -2104,6 +2297,7 @@ sa_result sa::backend_create(sa_engine &engine)
                                        GPU_RB_DEPTH24_STENCIL8);
     C3D_RenderTargetSetOutput(b->bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_FLAGS);
     /* the garden menu's letters (bottom_text) */
+    market_load();
     if (FILE *file = fopen("sdmc:/sa3ds/settings.txt", "r")) {
         char line[128];
         int n;
@@ -2268,6 +2462,18 @@ sa_result sa_input_sample(sa_engine *engine, uint32_t port, sa_pad *pad)
         if (orbit.consumeL) keys &= ~(KEY_L | KEY_ZL);
         cancelOrbit = keys & (KEY_L | KEY_ZL | KEY_R | KEY_ZR);
     }
+    static u32 shopConsumed;
+    shopConsumed &= keys;
+    if (garden_now() && garden_tab==TAB_SHOP && nearby && !sa3ds_hud_bottom) {
+        shopConsumed |= keys & (KEY_DUP | KEY_DDOWN | KEY_A | KEY_B);
+        u32 pressed=hidKeysDown();
+        if (pressed & KEY_B) market_back();
+        else if (pressed & KEY_A) {
+            if (selected>=0) market_confirm(); else market_choose(cursor);
+        } else if (selected<0 && (pressed & (KEY_DUP | KEY_DDOWN)))
+            cursor=(cursor+((pressed & KEY_DUP) ? 2 : 1))%3;
+    }
+    keys &= ~shopConsumed;
     hidCircleRead(&circle);
     /* the VMU game takes the buttons while its tab shows in a garden, and
      * the game the pad's neutral */

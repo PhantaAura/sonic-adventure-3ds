@@ -640,3 +640,19 @@ Optional lines in /sa3ds/settings.txt, read at startup (defaults shown):
 
 Use 0 to disable touch camera, 25–200 for sensitivity, and 1 to invert an
 orbit axis. Scripted, fixed, boss and demo cameras keep their original controls.
+
+## Garden Black Market (experimental)
+
+In a Chao Garden, stay near the merchant by the entrance and tap SHOP.
+Choose Buy or Sell, then confirm. Use touch or D-pad up and down, A to select and B to back out. Leave the shop to pick up fruit.
+GARDEN FRUIT costs 10 rings, SPECIAL FRUIT 20 and a regular egg 100.
+Carry a fruit to sell it for 5 rings. Pets and eggs cannot be sold.
+Purchased fruit drops near the player. The garden's normal saving rules
+apply to an egg. Leave the garden normally so it can save.
+
+The action-stage results screen credits the rings you finish with.
+All characters on this SD installation share a separate wallet. Back up
+/sa3ds/rings0.dat and /sa3ds/rings1.dat together with your card. Wallet
+changes are written immediately, so quitting without saving the garden
+can lose an item without undoing its cost. There is no DX data dependency.
+The merchant is a display-only child Chao using the garden model.
