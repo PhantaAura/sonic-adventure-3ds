@@ -656,3 +656,9 @@ All characters on this SD installation share a separate wallet. Back up
 changes are written immediately, so quitting without saving the garden
 can lose an item without undoing its cost. There is no DX data dependency.
 The merchant is a display-only child Chao using the garden model.
+
+### English mission cards and menus
+The US disc importer (make us) now also creates UI_EN.BIN. Keep it in
+/sa3ds/us/ alongside TEXT_EN.BIN. The pack covers mission cards and selected
+menu, stage, tutorial and results graphics. Unmatched images stay Japanese.
+Use text japanese in /sa3ds/settings.txt for the original graphics and text.

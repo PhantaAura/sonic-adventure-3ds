@@ -13,6 +13,8 @@
 
 #include "load_stats.h"
 #include "texels.h"
+extern "C" const char *native_disc_extra;
+extern "C" int native_text_english;
 
 /* a texture's load's step, which the 3DS's watchdog reports (front.c) */
 extern "C" volatile int sa3ds_texture_step;
@@ -880,6 +882,22 @@ sa_handle Client::packed_texture(int place)
         gpu_bytes[place] < sizeof(sa_gpu_texels)) {
         return SA_NULL;
     }
+    if (gpu_bytes[place] & 0x80000000u) {
+        auto entry = std::lower_bound(ui_entries.begin(), ui_entries.end(), (uint32_t)place,
+            [](const auto &e, uint32_t key) { return e.place < key; });
+        std::vector<uint8_t> data(entry->bytes);
+        if (!fseek(ui_pack, entry->offset, SEEK_SET) &&
+            fread(data.data(), 1, data.size(), ui_pack) == data.size()) {
+            sa_gpu_texels h;
+            memcpy(&h, data.data(), sizeof h);
+            if (h.width == texels_side(h.width) && h.height == texels_side(h.height) &&
+                h.format >= TEXELS_RGBA5551 && h.format <= TEXELS_RGBA4 &&
+                sizeof h + texels_bytes(h.width, h.height, h.format) == data.size()) {
+                return make(SA_KIND_TEXTURE, SA_FORMAT_GPU, std::move(data));
+            }
+        }
+        gpu_bytes[place] &= 0x7fffffffu;
+    }
     constexpr uint32_t WINDOW = 512U << 10;
     const uint32_t at = gpu_offsets[place], size = gpu_bytes[place];
 
@@ -911,6 +929,43 @@ sa_handle Client::packed_texture(int place)
 }
 
 /* the pack's table, where it matches the index's places */
+/* Definitive resolves English text from native_disc_extra. UI art is already
+ * packed on 3DS, so redirect only the matching Japanese texture places.
+ * Keep the base pack's window intact and fall back on any failed read. */
+static void open_english_ui(Client &client)
+{
+    if (!native_text_english || !native_disc_extra || !client.gpu_pack) return;
+    std::string path = std::string(native_disc_extra) + "/UI_EN.BIN";
+    FILE *in = fopen(path.c_str(), "rb");
+    if (!in) return;
+
+    struct Entry { uint32_t file, gbix, offset, bytes; };
+    char magic[4];
+    uint32_t count;
+    if (fread(magic, 1, 4, in) != 4 || memcmp(magic, "SAE1", 4) ||
+        fread(&count, 4, 1, in) != 1 || count == 0 || count > 1024) {
+        fclose(in);
+        return;
+    }
+    std::vector<Entry> table(count);
+    if (fread(table.data(), sizeof(Entry), count, in) != count) {
+        fclose(in);
+        return;
+    }
+    for (const auto &e : table) {
+        if (e.bytes < 8 || e.bytes > 524296 || e.offset > 0x7ff00000) continue;
+        int place = client.pvrs.find(e.gbix, "", e.file);
+        if (place >= 0 && client.pvrs.places()[place].global_index == e.gbix)
+            client.ui_entries.push_back({(uint32_t)place, e.offset, e.bytes});
+    }
+    std::sort(client.ui_entries.begin(), client.ui_entries.end(),
+              [](const auto &a, const auto &b) { return a.place < b.place; });
+    for (const auto &e : client.ui_entries) client.gpu_bytes[e.place] |= 0x80000000u;
+    client.ui_pack = in;
+    fprintf(stderr, "sa3ds: %u English UI textures mapped of %u\n",
+            (unsigned)client.ui_entries.size(), (unsigned)count);
+}
+
 static void open_gpu_pack(Client &client)
 {
     FILE *in = fopen("romfs:/textures.gpu", "rb");
@@ -992,6 +1047,7 @@ sa_pc_client *sa_pc_client_create(sa_engine *engine, const char *const *roots)
     fprintf(stderr, "sa3ds: the texture index took %ld bytes of heap for %u places\n",
             (long)(mallinfo().uordblks - before_index.uordblks), made->pvrs.count());
     open_gpu_pack(*made);
+    open_english_ui(*made);
 #else
     made->pvrs.index(made->disc, "SONICADV");
 #endif
@@ -1056,6 +1112,10 @@ sa_result sa_pc_client_destroy(sa_pc_client *client)
         result = SA_ERR_INVALID;
     }
     if (result == SA_OK) {
+#ifdef SA_3DS
+        if (c->ui_pack) fclose(c->ui_pack);
+        if (c->gpu_pack) fclose(c->gpu_pack);
+#endif
         delete c;
     }
     return result;

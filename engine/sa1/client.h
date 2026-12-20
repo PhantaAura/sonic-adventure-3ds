@@ -125,6 +125,9 @@ public:
     /* romfs:/textures.gpu, each place of pvrs's index as the GPU reads it,
      * and its table (engine/3ds/texels.h) */
     FILE *gpu_pack = nullptr;
+    FILE *ui_pack = nullptr;
+    struct UiEntry { uint32_t place, offset, bytes; };
+    std::vector<UiEntry> ui_entries;
     std::vector<uint32_t> gpu_offsets, gpu_bytes;
     /* the pack's bytes read last, from window_at: a PVM's textures lie
      * together in the pack, and one read of the window serves the run of
