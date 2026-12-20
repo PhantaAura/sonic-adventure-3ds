@@ -89,6 +89,29 @@ uint64_t merged_batches;
 extern "C" void C3Di_UpdateContext(void);
 extern "C" int sa3ds_uniforms_unchanged;
 
+#include "touch_camera.hpp"
+
+static TouchCamera orbit;
+static bool cancelOrbit;
+
+extern "C" int sa3ds_touch_read(int allowed, int *dx, int *dy, int *zoom)
+{
+    if (!allowed || !orbit.enabled) {
+        orbit.clear();
+        return 0;
+    }
+    orbit.active = true;
+    orbit.lastFrame = osGetTime();
+    if (cancelOrbit) return 0;
+    *dx = orbit.dx * orbit.sensitivity * orbit.sx;
+    *dy = orbit.dy * orbit.sensitivity * orbit.sy / 2;
+    *zoom = orbit.zoom * orbit.sensitivity;
+    int result = orbit.reset ? 3 : (orbit.drag || *dx || *dy || *zoom) ? 2 : 1;
+    orbit.dx = orbit.dy = orbit.zoom = 0;
+    orbit.reset = false;
+    return result;
+}
+
 namespace {
 
 /* the top screen, as the GPU's framebuffer holds it: 240 wide and 400 tall,
@@ -1207,11 +1230,6 @@ uint32_t backdrop(Backend &b, uint32_t at)
  * last picture the game wrote (engine/native/lcd.c), from the game's thread
  * into one of two buffers, which the drawing reads whole */
 constexpr int VMU_W = 48, VMU_H = 32, VMU_BYTES = VMU_W * VMU_H / 8;
-/* each LCD pixel at 5 bottom pixels square, the screen 240 by 160, in a
- * shell 20 wider each side and 25 taller above and below */
-constexpr float VMU_DOT = 5.0F;
-constexpr float VMU_PANEL_LEFT = (BOTTOM_W - VMU_W * VMU_DOT) / 2.0F;
-constexpr float VMU_PANEL_TOP = 30.0F;
 /* Packed RGBA. Approximate the reflective LCD in daylight. */
 constexpr uint32_t VMU_SHELL = 0xffd5dcde;
 constexpr uint32_t VMU_GROUND = 0xffb6c7a8;
@@ -1632,13 +1650,35 @@ void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
 }
 
 /* the bottom screen in a garden: a bar of three tabs, and under it the VMU,
- * the Chao page or the adventure's. elsewhere the VMU alone */
+ * the Chao page or the adventure's. Elsewhere show the touch controls. */
 void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
 {
     const sa1_garden_view *view = garden_now();
 
     if (view == nullptr) {
-        vmu_panel(flat, text, VMU_DOT, VMU_PANEL_TOP, vmu_picture());
+        // A quiet surface for swiping. No VMU or garden buttons in stages.
+        constexpr uint32_t navy = 0xff38180a, blue = 0xff663113;
+        constexpr uint32_t cyan = 0xffffcf61;
+        bottom_quad(flat, 0, 0, 320, 240, navy);
+        if (!orbit.enabled) return;
+        auto label = [&](const char *str, int y, int scale, uint32_t color) {
+            bottom_text(text, (320-text_width(str, scale))/2.0F, y, scale, color, str);
+        };
+        label("CAMERA", 16, 2, MENU_WHITE);
+        bottom_quad(flat, 16, 44, 304, 172, blue);
+        for (int side : {-1, 1}) {
+            for (int i = 0; i < 6; ++i) {
+                int x = 159 + side * (58 - 2*i);
+                int y = 107 + side * (46 - 2*i);
+                for (int d : {-1, 1}) {
+                    bottom_quad(flat, x, 107+d*2*i, x+2, 109+d*2*i, cyan);
+                    bottom_quad(flat, 159+d*2*i, y, 161+d*2*i, y+2, cyan);
+                }
+            }
+        }
+        label("SWIPE", 101, 2, MENU_WHITE);
+        label("L + SWIPE UP / DOWN   ZOOM", 189, 1, MENU_GOLD);
+        label("DOUBLE TAP   RECENTER", 211, 1, MENU_WHITE);
         return;
     }
     static const char *const tab_names[TABS] = {"VMU", "CHAO", "VMU GAME"};
@@ -1669,21 +1709,18 @@ void bottom_tap(int x, int y)
 {
     const sa1_garden_view *view = garden_now();
 
-    if (sa3ds_hud_bottom || !native_vmu_show_on()) {
+    if (!view || sa3ds_hud_bottom || !native_vmu_show_on()) {
         return;
     }
-    if (!view || garden_tab == TAB_VMU ||
+    if (garden_tab == TAB_VMU ||
         (garden_tab == TAB_ADVENTURE && vmu_game_state == VMU_GAME_PLAYING)) {
-        int half = view ? VMU_W * 2 + 16 : (int)(VMU_W * VMU_DOT / 2) + 20;
-        int first = !view ? 10 : garden_tab == TAB_VMU ? 48 : 42;
+        int half = VMU_W * 2 + 16;
+        int first = garden_tab == TAB_VMU ? 48 : 42;
 
         if (x >= BOTTOM_W / 2 - half && x < BOTTOM_W / 2 + half && y >= first && y < 236) {
             toggle_vmu_display();
             return;
         }
-    }
-    if (view == nullptr) {
-        return;
     }
     if (y < MENU_BAR_H) {
         int tab = x * TABS / BOTTOM_W;
@@ -2067,6 +2104,18 @@ sa_result sa::backend_create(sa_engine &engine)
                                        GPU_RB_DEPTH24_STENCIL8);
     C3D_RenderTargetSetOutput(b->bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_FLAGS);
     /* the garden menu's letters (bottom_text) */
+    if (FILE *file = fopen("sdmc:/sa3ds/settings.txt", "r")) {
+        char line[128];
+        int n;
+        while (fgets(line, sizeof line, file)) {
+            if (sscanf(line, "touchcamera %d", &n) == 1) orbit.enabled = n != 0;
+            if (sscanf(line, "camsensitivity %d", &n) == 1)
+                orbit.sensitivity = n < 25 ? 25 : n > 200 ? 200 : n;
+            if (sscanf(line, "caminvertx %d", &n) == 1) orbit.sx = n ? -1 : 1;
+            if (sscanf(line, "caminverty %d", &n) == 1) orbit.sy = n ? -1 : 1;
+        }
+        fclose(file);
+    }
     if (FILE *file = fopen(VMU_PREF, "rb")) {
         vmu_digital.store(fgetc(file) == 'd');
         fclose(file);
@@ -2207,12 +2256,17 @@ sa_result sa_input_sample(sa_engine *engine, uint32_t port, sa_pad *pad)
 
     hidScanInput();
     keys = hidKeysHeld();
-    /* a tap on the bottom screen goes to the garden's menu (bottom_tap) */
-    if (hidKeysDown() & KEY_TOUCH) {
-        touchPosition touch;
-
-        hidTouchRead(&touch);
-        bottom_tap(touch.px, touch.py);
+    touchPosition touch = {};
+    if (keys & KEY_TOUCH) hidTouchRead(&touch);
+    uint64_t now = osGetTime();
+    cancelOrbit = false;
+    if (garden_now() || !orbit.active || now - orbit.lastFrame > 500) {
+        orbit.clear();
+        if (garden_now() && (hidKeysDown() & KEY_TOUCH)) bottom_tap(touch.px, touch.py);
+    } else {
+        orbit.sample(now, keys & KEY_TOUCH, touch.px, touch.py, keys & (KEY_L | KEY_ZL));
+        if (orbit.consumeL) keys &= ~(KEY_L | KEY_ZL);
+        cancelOrbit = keys & (KEY_L | KEY_ZL | KEY_R | KEY_ZR);
     }
     hidCircleRead(&circle);
     /* the VMU game takes the buttons while its tab shows in a garden, and

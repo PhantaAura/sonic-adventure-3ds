@@ -105,7 +105,7 @@ English voices and text default on with these files. Unmatched lines keep
 the original audio or text. New VMU game transfers use the English
 `SAMP_LCD.PRS` when available. An existing VMU game keeps its language.
 
-Tap the VMU display to switch between the tinted LCD and black-and-white
+In the Chao Garden, tap the VMU display to switch between the tinted LCD and black-and-white
 Digital palettes. The choice lives in `sa3ds/vmu-display.txt`, separately
 from the memory card. In VMU GAME, press A+B to start Chao Adventure and
 hold SELECT for MODE to save and exit.
@@ -621,3 +621,22 @@ nix build --no-link --print-out-paths github:bandithedoge/devkitNix#devkitARM
 and links `tools/devkitpro` to the output's `opt/devkitpro`, keeping the store
 path in `tools/devkitpro.txt`. `DEVKITPRO` names the tree, and defaults to that
 link.
+
+## Touch camera
+
+In normal follow views, slide left or right to orbit and up or down to
+raise or lower the camera. Hold L before touching and drag up to zoom in
+or down to zoom out. Double-tap near the same spot within 300 ms to reset
+behind the player. Move to resume following after a short hold. The usual
+shoulder controls remain available without touch. The VMU and Chao Adventure
+are exclusive to the Chao Garden. Tap the VMU there to switch display modes.
+
+Optional lines in /sa3ds/settings.txt, read at startup (defaults shown):
+
+    touchcamera 1
+    camsensitivity 100
+    caminvertx 0
+    caminverty 0
+
+Use 0 to disable touch camera, 25–200 for sensitivity, and 1 to invert an
+orbit axis. Scripted, fixed, boss and demo cameras keep their original controls.
