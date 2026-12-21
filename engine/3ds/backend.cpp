@@ -2301,13 +2301,16 @@ void render(Backend &b)
     };
     auto end_run = [&]() {
         if (order.size() - run > 1) {
-            std::stable_sort(order.begin() + run, order.end(),
+            std::sort(order.begin() + run, order.end(),
                              [](const pc::Batch *x, const pc::Batch *y) {
                                  uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
                                  uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
 
                                  if (rx != ry) {
                                      return rx > ry;
+                                 }
+                                 if (rx != 0 && x->state.reserved != y->state.reserved) {
+                                     return x->state.reserved < y->state.reserved;
                                  }
                                  if (x->state.texture != y->state.texture) {
                                      return x->state.texture < y->state.texture;
@@ -2325,7 +2328,7 @@ void render(Backend &b)
     };
 
     order.clear();
-    const bool do_batch_sort = sa3ds_batch_sort && batches.size() > 1;
+    const bool do_batch_sort = batches.size() > 1;
     if (do_batch_sort) {
         order.reserve(batches.size());
         for (const pc::Batch &batch : batches) {

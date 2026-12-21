@@ -329,7 +329,9 @@ private:
     void cache_release(CacheItem &item);
     bool resident_cached(const sa_draw &d, const MeshView &mesh,
                          const sa_material *materials, const uint32_t *textures,
-                         const sa_shade &shade, const float light[3]);
+                         const sa_shade &shade, const float light[3],
+                         bool &skip_ring);
+    uint16_t add_resident_world(const float m[12], const float light[3], uint8_t palette);
     /* all a resident draw's corners read: its mesh, tint, materials,
      * textures and shade. its light and palettes go to the shader with each
      * draw, so light and palettes stay 0 */
@@ -357,7 +359,9 @@ private:
     bool baking_ = false;
     bool skip_opaque_ = false;
     std::unordered_map<uint64_t, ResidentEntry> residents_;
+    static constexpr uint32_t RESIDENT_WORLD_HASH_SIZE = 64;
     std::vector<ResidentWorld> resident_worlds_;
+    uint16_t resident_world_hash_[RESIDENT_WORLD_HASH_SIZE]{};
     uint64_t resident_at_ = 0; /* the ring's next corner, ever rising */
     /* the earliest corner of an entry the open picture draws: no upload
      * may pass over it */
@@ -400,7 +404,7 @@ private:
     uint16_t blend_state_hash_[BLEND_STATE_HASH_SIZE]{};
     std::vector<BlendVerts> blend_pool_verts_;
     std::vector<BlendCenter> blend_pool_centers_;
-    std::vector<BlendVerts> blend_frame_verts_;
+    std::vector<BlendVerts> blend_frame_verts_, last_blend_frame_verts_;
     uint32_t blend_tri_total_ = 0;
     uint16_t add_blend_state(const State &s);
     uint32_t push_frame_blend_verts(const Vertex v[3])

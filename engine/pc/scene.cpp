@@ -592,38 +592,62 @@ bool Scene::replay(uint64_t key, const sa_draw &d, const sa_shade &shade)
         BlendTriangle *__restrict dst = blend_list_.data() + now.blends;
 #ifdef SA_3DS
         uint16_t prev_old = UINT16_MAX, prev_new = 0;
+        const float *v = look();
+        const float v8 = v[8], v9 = v[9], v10 = v[10], v11 = v[11];
 
-        if (same_view_z_) {
-            for (uint32_t i = 0; i < bc; i++) {
-                BlendTriangle t = src[i];
-                uint16_t old_idx = t.state_idx;
+        for (uint32_t i = 0; i < bc; i++) {
+            BlendTriangle t = src[i];
+            uint16_t old_idx = t.state_idx;
 
-                if (old_idx != prev_old) {
-                    prev_old = old_idx;
-                    prev_new = add_blend_state(last_blend_states_[old_idx]);
-                }
-                t.state_idx = prev_new;
-                dst[i] = t;
+            if (old_idx != prev_old) {
+                prev_old = old_idx;
+                prev_new = add_blend_state(last_blend_states_[old_idx]);
             }
-        } else {
-            const float *v = look();
-            const float v8 = v[8], v9 = v[9], v10 = v[10], v11 = v[11];
-            const BlendCenter *__restrict centers = blend_pool_centers_.data();
+            t.state_idx = prev_new;
+            if ((t.pool_idx & BLEND_POOL_FRAME_BIT) != 0) {
+                /* Two-stage promotion: a dynamic draw that stayed identical for
+                 * 2 consecutive frames promotes once into persistent blend_pool_verts_
+                 * so frame N+2 onward is zero-copy without animated meshes ever
+                 * polluting or resetting the persistent pool. */
+                const uint32_t fidx = t.pool_idx & 0x7fffffffU;
+                const uint32_t tri_cnt = t.count & 0x7fffU;
+                const BlendVerts *fsrc = last_blend_frame_verts_.data() + fidx;
+                float cx = 0.0F, cy = 0.0F, cz = 0.0F;
 
-            for (uint32_t i = 0; i < bc; i++) {
-                BlendTriangle t = src[i];
-                uint16_t old_idx = t.state_idx;
+                for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                    const Vertex *tc = fsrc[ti].corners;
 
-                if (old_idx != prev_old) {
-                    prev_old = old_idx;
-                    prev_new = add_blend_state(last_blend_states_[old_idx]);
+                    cx += tc[0].at[0] + tc[1].at[0] + tc[2].at[0];
+                    cy += tc[0].at[1] + tc[1].at[1] + tc[2].at[1];
+                    cz += tc[0].at[2] + tc[1].at[2] + tc[2].at[2];
                 }
-                t.state_idx = prev_new;
-                const BlendCenter &ctr = centers[t.pool_idx];
+                const float inv = 1.0F / static_cast<float>(tri_cnt * 3U);
+
+                cx *= inv;
+                cy *= inv;
+                cz *= inv;
+                if (blend_pool_verts_.size() + tri_cnt <= 9216) {
+                    const uint32_t np = static_cast<uint32_t>(blend_pool_verts_.size());
+
+                    blend_pool_verts_.insert(blend_pool_verts_.end(), fsrc, fsrc + tri_cnt);
+                    blend_pool_centers_.resize(np + tri_cnt);
+                    blend_pool_centers_[np] = BlendCenter{cx, cy, cz};
+                    t.pool_idx = np;
+                } else {
+                    const uint32_t nf = static_cast<uint32_t>(blend_frame_verts_.size());
+
+                    blend_frame_verts_.insert(blend_frame_verts_.end(), fsrc, fsrc + tri_cnt);
+                    t.pool_idx = nf | BLEND_POOL_FRAME_BIT;
+                }
+                if (!same_view_z_) {
+                    t.own_z = v8 * cx + v9 * cy + v10 * cz + v11;
+                }
+            } else if (!same_view_z_) {
+                const BlendCenter &ctr = blend_pool_centers_[t.pool_idx];
 
                 t.own_z = v8 * ctr.x + v9 * ctr.y + v10 * ctr.z + v11;
-                dst[i] = t;
             }
+            dst[i] = t;
         }
 #else
         memcpy(dst, src, bc * sizeof(BlendTriangle));
@@ -664,6 +688,7 @@ void Scene::begin(const sa_picture &picture)
 {
 #ifdef SA_3DS
     resident_worlds_.clear();
+    memset(resident_world_hash_, 0, sizeof resident_world_hash_);
     /* the GPU may still read the last picture's entries until the backend
      * waits for it, after this picture's uploads: they stay as the open
      * picture's do */
@@ -689,6 +714,7 @@ void Scene::begin(const sa_picture &picture)
         std::swap(last_blend_list_, blend_list_);
 #ifdef SA_3DS
         std::swap(last_blend_states_, blend_states_);
+        std::swap(last_blend_frame_verts_, blend_frame_verts_);
 #endif
         std::swap(last_runs_, runs_);
         std::swap(last_placings_, placings_);
@@ -697,9 +723,9 @@ void Scene::begin(const sa_picture &picture)
         placings_.clear();
         keys_.clear();
 #ifdef SA_3DS
-        /* Cap persistent blend vertex pool (reusable draws only) at ~680 KB
-         * so memory-heavy stages like Speed Highway keep >2 MB free heap. */
-        if (blend_pool_verts_.size() > 8192) {
+        /* Cap persistent blend vertex pool (static/promoted draws only) at
+         * ~1 MB so animated meshes never reset static replays. */
+        if (blend_pool_verts_.size() > 9216) {
             blend_pool_verts_.clear();
             blend_pool_centers_.clear();
             last_blend_list_.clear();
@@ -1026,10 +1052,55 @@ bool Scene::cache_acquire(CacheItem &item, uint32_t count)
  * On hit (matching mesh.serial + immutable materials pointer), emits pre-merged
  * material-sorted batches directly without scanning meshsets or touching vertex
  * arrays. */
+uint16_t Scene::add_resident_world(const float m[12], const float light[3], uint8_t palette)
+{
+    ResidentWorld w;
+
+    memcpy(w.m, m, sizeof w.m);
+    memcpy(w.light, light, 3 * sizeof(float));
+    w.light[3] = static_cast<float>(palette & 7);
+    if (!resident_worlds_.empty() && memcmp(&resident_worlds_.back(), &w, sizeof w) == 0) {
+        return static_cast<uint16_t>(resident_worlds_.size() - 1);
+    }
+    uint32_t words[16];
+
+    memcpy(words, &w, sizeof words);
+    uint32_t h = 2166136261U;
+
+    for (uint32_t i = 0; i < 16; i++) {
+        h = (h ^ words[i]) * 16777619U;
+    }
+    uint32_t slot = (h ^ (h >> 16)) & (RESIDENT_WORLD_HASH_SIZE - 1);
+
+    for (uint32_t probe = 0; probe < 4; probe++) {
+        uint16_t entry = resident_world_hash_[(slot + probe) & (RESIDENT_WORLD_HASH_SIZE - 1)];
+
+        if (entry == 0) {
+            uint16_t out = static_cast<uint16_t>(resident_worlds_.size());
+
+            resident_worlds_.push_back(w);
+            if (out < UINT16_MAX) {
+                resident_world_hash_[(slot + probe) & (RESIDENT_WORLD_HASH_SIZE - 1)] =
+                    static_cast<uint16_t>(out + 1U);
+            }
+            return out;
+        }
+        if (memcmp(&resident_worlds_[entry - 1U], &w, sizeof w) == 0) {
+            return static_cast<uint16_t>(entry - 1U);
+        }
+    }
+    uint16_t out = static_cast<uint16_t>(resident_worlds_.size());
+
+    resident_worlds_.push_back(w);
+    return out;
+}
+
 bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                             const sa_material *materials, const uint32_t *textures,
-                            const sa_shade &shade, const float light[3])
+                            const sa_shade &shade, const float light[3],
+                            bool &skip_ring)
 {
+    skip_ring = false;
     if (resident_ring_size_ == resident_host_->size || mesh.serial == 0 ||
         mesh.meshsets == 0 || mesh.meshsets > 128 ||
         shade.mode != SA_SHADE_PALETTE ||
@@ -1118,9 +1189,11 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
             uint32_t flags = materials[head.material].flags;
 
             if (flags & SA_MAT_CONSTANT) {
+                skip_ring = true;
                 return false;
             }
             if (mesh.normals == nullptr && (flags & SA_MAT_ENV) != 0) {
+                skip_ring = true;
                 return false;
             }
             white_seen = white_seen || (flags & SA_MAT_WHITE) != 0;
@@ -1142,6 +1215,9 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                 opaque_corners += head.corners;
             }
             scan += meshset_bytes(head);
+        }
+        if (blend_sets != 0 || white_seen || opaque_corners == 0) {
+            skip_ring = true;
         }
         if (opaque_corners == 0) {
             return false;
@@ -1247,13 +1323,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
         resident_uploaded_ += opaque_corners;
     }
     item.seen = cache_clock_;
-    ResidentWorld world;
-
-    memcpy(world.m, d.object_to_world, sizeof world.m);
-    memcpy(world.light, light, 3 * sizeof(float));
-    world.light[3] = static_cast<float>(shade.palette & 7);
-    resident_worlds_.push_back(world);
-    uint16_t world_index = static_cast<uint16_t>(resident_worlds_.size() - 1);
+    uint16_t world_index = add_resident_world(d.object_to_world, light, shade.palette);
     uint32_t base_slot = resident_ring_size_ + item.page * RESIDENT_CACHE_PAGE;
     uint32_t fog_bits = static_cast<uint32_t>(shade.fog & 3) << BATCH_FOG_SHIFT;
     uint8_t depth_write = shade.flags & SA_SHADE_NO_DEPTH_WRITE ? 0 : 1;
@@ -1319,8 +1389,13 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
                           const sa_material *materials, const uint32_t *textures,
                           const sa_shade &shade, const float light[3])
 {
-    if (resident_cached(d, mesh, materials, textures, shade, light)) {
+    bool skip_ring = false;
+
+    if (resident_cached(d, mesh, materials, textures, shade, light, skip_ring)) {
         return true;
+    }
+    if (skip_ring) {
+        return false;
     }
     const uint8_t *scan = mesh.sets;
     uint32_t total_corners = 0;
@@ -1531,18 +1606,14 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
         entry = &made;
     }
 drawn:
-    ResidentWorld world;
     uint32_t slot = static_cast<uint32_t>(entry->at % resident_ring_size_);
+    uint16_t world_index = add_resident_world(d.object_to_world, light, shade.palette);
 
-    memcpy(world.m, d.object_to_world, sizeof world.m);
-    memcpy(world.light, light, 3 * sizeof(float));
-    world.light[3] = static_cast<float>(shade.palette & 7);
-    resident_worlds_.push_back(world);
     for (const Batch &made : entry->batches) {
         Batch out = made;
 
         out.state.flags |= BATCH_RESIDENT;
-        out.state.reserved = static_cast<uint16_t>(resident_worlds_.size() - 1);
+        out.state.reserved = world_index;
         out.first = slot + made.first;
         batches_.push_back(out);
     }
@@ -1902,7 +1973,7 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
 #ifdef SA_3DS
         uint16_t blend_state_idx = blended ? add_blend_state(state) : 0;
         uint32_t pool_first = 0;
-        const bool pool_persistent = (key != 0);
+        const bool pool_persistent = (key != 0) && ((d.instance & SA_INSTANCE_SCENE) != 0);
         const uint32_t tri_n = corner_count / 3;
         constexpr uint32_t COMPACT_MAX_TRIS = 64;
         constexpr uint32_t RUN_MAX_TRIS = 32;
