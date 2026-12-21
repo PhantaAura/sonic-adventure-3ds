@@ -1864,21 +1864,50 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
 
 /* voice_frame for count frames, into Q5 int32 left and right, where nothing
  * but the voice's own frames comes between them: ADPCM, PCM16, and PCM8 voices
- * with no LFO run in integer registers on ARM11, splitting at loop_end rather
- * than falling back to double-precision voice_frame. */
+ * run in integer registers on ARM11. Voices with LFO update pitch/gain at
+ * control rate (every 16 samples, ~2 kHz) and share the same fast paths. */
 void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict right,
                         uint32_t count)
 {
     if (count == 0 || !v.on) {
         return;
     }
-    const double advance = v.step * RATE_SCALE;
+    if (!nonzero(v.pitch_depth) && !nonzero(v.level_depth)) {
+        voice_block_run(v, left, right, count, 1.0, 1.0F);
+        return;
+    }
+    constexpr uint32_t LFO_STEP_SAMPLES = 16;
+    uint32_t done = 0;
+
+    while (done < count && v.on) {
+        uint32_t sub = count - done < LFO_STEP_SAMPLES ? count - done : LFO_STEP_SAMPLES;
+        double lfo_pitch = 1.0, lfo_gain = 1.0;
+
+        lfo_frame(v, lfo_pitch, lfo_gain);
+        if (sub > 1) {
+            v.lfo += v.lfo_step * static_cast<double>(sub - 1);
+            if (v.lfo >= 1.0) {
+                v.lfo -= floor(v.lfo);
+            }
+        }
+        voice_block_run(v, left + done, right + done, sub, lfo_pitch,
+                        static_cast<float>(lfo_gain));
+        done += sub;
+    }
+}
+
+void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restrict right,
+                            uint32_t count, double pitch_mul, float gain_mul)
+{
+    if (count == 0 || !v.on) {
+        return;
+    }
+    const double advance = v.step * pitch_mul * RATE_SCALE;
     const uint32_t mem_need =
         v.format == FORMAT_ADPCM   ? v.loop_end / 2 + 1
         : v.format == FORMAT_PCM16 ? v.loop_end * 2
                                    : v.loop_end;
-    bool fast_base = !nonzero(v.pitch_depth) && !nonzero(v.level_depth) &&
-                     v.loop_end > 1 && v.start + mem_need < SOUND_MEMORY &&
+    bool fast_base = v.loop_end > 1 && v.start + mem_need < SOUND_MEMORY &&
                      advance >= 0 && advance < 256.0 && v.position >= 0 &&
                      v.position < static_cast<double>(v.loop_end);
 
@@ -1895,6 +1924,7 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
     const bool filtered = v.filtered;
     int phase = v.phase;
     float level = static_cast<float>(v.level);
+    const float v_gain = v.gain * gain_mul;
     const bool steady_env =
         !filtered &&
         ((phase == PHASE_DECAY2 && v.decay2 == 0.0) ||
@@ -1914,7 +1944,7 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
         const bool fast_pcm8 = (v.format == FORMAT_PCM8);
 
         if (pcm != nullptr || fast_pcm16 || fast_pcm8) {
-            const float scale = v.gain * envelope_gain(level) * (MASTER * GAIN_SCALE);
+            const float scale = v_gain * envelope_gain(level) * (MASTER * GAIN_SCALE);
             const int32_t gl_q = clamp_gain_q15(scale * v.direct_left);
             const int32_t gr_q = clamp_gain_q15(scale * v.direct_right);
             const uint32_t loop_end_fp = v.loop_end << 15;
@@ -2087,7 +2117,9 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
     const uint64_t adv_fp = static_cast<uint64_t>(advance * 4294967296.0);
     uint32_t decoded = v.decoded;
     int32_t value = v.value, quant = v.quant, previous = v.previous;
-    const float gain = v.gain, to_left = v.direct_left, to_right = v.direct_right;
+    const float gain = v_gain, to_left = v.direct_left, to_right = v.direct_right;
+    const int16_t *__restrict cached_pcm =
+        (v.loops && v.format == FORMAT_ADPCM) ? pcm_cache_get(v) : nullptr;
 
     auto decode_sample = [&](uint32_t at, int32_t &a_out, int32_t &b_out) {
         if (v.format == FORMAT_ADPCM) {
@@ -2196,7 +2228,10 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
             int32_t frac15 = static_cast<int32_t>(static_cast<uint32_t>(pos_fp) >> 17);
             int32_t a, b;
 
-            if (is_adpcm) {
+            if (cached_pcm != nullptr) {
+                a = cached_pcm[at];
+                b = cached_pcm[at + 1];
+            } else if (is_adpcm) {
                 while (decoded <= at + 1) {
                     uint32_t n = decoded;
 
@@ -2303,7 +2338,10 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
                 int32_t frac15 = static_cast<int32_t>(static_cast<uint32_t>(pos_fp) >> 17);
                 int32_t a, b;
 
-                if (is_adpcm) {
+                if (cached_pcm != nullptr) {
+                    a = cached_pcm[at];
+                    b = cached_pcm[at + 1];
+                } else if (is_adpcm) {
                     while (decoded <= at + 1) {
                         uint32_t n = decoded;
 
@@ -2455,6 +2493,13 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
         v.filter_b2 = fb2;
         v.filter_phase = filter_phase;
         v.filter_at = filter_at;
+    }
+    if (cached_pcm != nullptr && v.decoded > 0) {
+        v.decoded = 0;
+        v.value = 0;
+        v.quant = ADPCM_LEAST;
+        v.previous = 0;
+        v.loop_saved = false;
     }
     for (uint32_t k = fast_n; k < count && v.on; k++) {
         float fl = 0.0F, fr = 0.0F;

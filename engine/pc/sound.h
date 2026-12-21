@@ -235,7 +235,7 @@ private:
 #ifdef SA_3DS
     static constexpr uint32_t PCM_CACHE_SLOTS = 16;
     static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 98304;
-    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 1048576;
+    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 524288;
     struct PcmCacheEntry {
         uint32_t start = 0;
         uint32_t loop_start = 0;
@@ -253,6 +253,8 @@ private:
     void pcm_cache_clear();
     void voice_block(Voice &voice, int32_t *__restrict left, int32_t *__restrict right,
                      uint32_t count);
+    void voice_block_run(Voice &voice, int32_t *__restrict left, int32_t *__restrict right,
+                         uint32_t count, double pitch_mul, float gain_mul);
     void stream_block(Stream &stream, int32_t *__restrict left, int32_t *__restrict right,
                       uint32_t count);
     void render_blocks(int16_t *out, uint32_t frames);

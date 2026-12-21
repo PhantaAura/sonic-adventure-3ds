@@ -671,7 +671,7 @@ void Scene::begin(const sa_picture &picture)
     resident_used_from_ = UINT64_MAX;
     cache_clock_++;
     /* forget entries the ring has passed over, now and then */
-    if (resident_host_ != nullptr && residents_.size() > 4096) {
+    if (resident_host_ != nullptr && residents_.size() > 1024) {
         const uint32_t size = resident_ring_size_;
 
         for (auto at = residents_.begin(); at != residents_.end();) {
@@ -694,10 +694,9 @@ void Scene::begin(const sa_picture &picture)
         placings_.clear();
         keys_.clear();
 #ifdef SA_3DS
-        /* Cap persistent blend vertex pool (reusable draws only) at ~1.3 MB.
-         * Transient sprites/triangles live in blend_frame_verts_ and never
-         * pollute this pool. */
-        if (blend_pool_verts_.size() > 16384) {
+        /* Cap persistent blend vertex pool (reusable draws only) at ~680 KB
+         * so memory-heavy stages like Speed Highway keep >2 MB free heap. */
+        if (blend_pool_verts_.size() > 8192) {
             blend_pool_verts_.clear();
             blend_pool_centers_.clear();
             last_blend_list_.clear();
