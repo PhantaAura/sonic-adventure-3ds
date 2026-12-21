@@ -2472,16 +2472,17 @@ void render(Backend &b)
                 __builtin_prefetch((np & FRAME_BIT) ? &bfv[np & 0x7fffffffU] : &bv[np], 0, 0);
             }
             const pc::BlendTriangle &t = bl[static_cast<uint32_t>(bk[bi]) & 0x7fffffffU];
-            const pc::Vertex *tc =
-                (t.pool_idx & FRAME_BIT) ? bfv[t.pool_idx & 0x7fffffffU].corners
-                                         : bv[t.pool_idx].corners;
+            const uint32_t tri_cnt = t.count & 0x7fffU;
+            const uint32_t vert_cnt = tri_cnt * 3U;
+            const pc::BlendVerts *tbase =
+                (t.pool_idx & FRAME_BIT) ? &bfv[t.pool_idx & 0x7fffffffU] : &bv[t.pool_idx];
             const uint16_t sidx = t.state_idx;
 
             if (sidx != cached_sidx) {
                 cached_sidx = sidx;
                 cached_flags = bs[sidx].flags;
             }
-            if (sent + 3 > most_corners) {
+            if (sent + vert_cnt > most_corners) {
                 uint32_t skipped = static_cast<uint32_t>(bn - bi);
 
                 b.geometry_dropped_batches = skipped;
@@ -2493,56 +2494,61 @@ void render(Backend &b)
 
             if ((cached_flags & pc::BATCH_SCREEN) == 0) {
                 const float one = 1.0F;
-                const pc::Vertex &v0 = tc[0], &v1 = tc[1], &v2 = tc[2];
 
-                to[0].at[0] = v0.at[0] - cx;
-                to[0].at[1] = v0.at[1] - cy;
-                to[0].at[2] = v0.at[2] - cz;
-                to[0].at[3] = one;
-                to[0].uv[0] = v0.uv[0];
-                to[0].uv[1] = v0.uv[1];
-                to[0].color = v0.base;
-                to[1].at[0] = v1.at[0] - cx;
-                to[1].at[1] = v1.at[1] - cy;
-                to[1].at[2] = v1.at[2] - cz;
-                to[1].at[3] = one;
-                to[1].uv[0] = v1.uv[0];
-                to[1].uv[1] = v1.uv[1];
-                to[1].color = v1.base;
-                to[2].at[0] = v2.at[0] - cx;
-                to[2].at[1] = v2.at[1] - cy;
-                to[2].at[2] = v2.at[2] - cz;
-                to[2].at[3] = one;
-                to[2].uv[0] = v2.uv[0];
-                to[2].uv[1] = v2.uv[1];
-                to[2].color = v2.base;
+                for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                    const pc::Vertex *tc = tbase[ti].corners;
+                    Corner *__restrict dst = to + ti * 3U;
+                    const pc::Vertex &v0 = tc[0], &v1 = tc[1], &v2 = tc[2];
+
+                    dst[0].at[0] = v0.at[0] - cx;
+                    dst[0].at[1] = v0.at[1] - cy;
+                    dst[0].at[2] = v0.at[2] - cz;
+                    dst[0].at[3] = one;
+                    dst[0].uv[0] = v0.uv[0];
+                    dst[0].uv[1] = v0.uv[1];
+                    dst[0].color = v0.base;
+                    dst[1].at[0] = v1.at[0] - cx;
+                    dst[1].at[1] = v1.at[1] - cy;
+                    dst[1].at[2] = v1.at[2] - cz;
+                    dst[1].at[3] = one;
+                    dst[1].uv[0] = v1.uv[0];
+                    dst[1].uv[1] = v1.uv[1];
+                    dst[1].color = v1.base;
+                    dst[2].at[0] = v2.at[0] - cx;
+                    dst[2].at[1] = v2.at[1] - cy;
+                    dst[2].at[2] = v2.at[2] - cz;
+                    dst[2].at[3] = one;
+                    dst[2].uv[0] = v2.uv[0];
+                    dst[2].uv[1] = v2.uv[1];
+                    dst[2].color = v2.base;
+                }
                 if (!bounded_camera || (cached_flags & BOUNDED_BOTH) != BOUNDED_BOTH) {
                     bool positions_bounded = bounded_camera && (cached_flags & pc::BATCH_BOUNDED_WORLD);
                     bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;
 
-                    guard(to, 3, b.ahead, positions_bounded, uv_bounded);
+                    guard(to, vert_cnt, b.ahead, positions_bounded, uv_bounded);
                 }
                 if (sidx == top_bstate) {
-                    top.back().count += 3;
+                    top.back().count += vert_cnt;
                 } else {
                     const pc::State &st = bs[sidx];
 
                     if (!top.empty() && top.back().first + top.back().count == sent &&
                         !(top.back().batch->state.flags & pc::BATCH_RESIDENT) &&
                         same_state_words(top.back().batch->state, st)) {
-                        top.back().count += 3;
+                        top.back().count += vert_cnt;
                     } else {
                         pc::Batch nb;
 
                         nb.state = st;
                         nb.first = sent;
-                        nb.count = 3;
+                        nb.count = vert_cnt;
                         blend_batches.push_back(nb);
-                        top.push_back(Placed{&blend_batches.back(), sent, 3});
+                        top.push_back(Placed{&blend_batches.back(), sent, vert_cnt});
                     }
                     top_bstate = sidx;
                 }
-                sent += 3;
+                sent += vert_cnt;
                 continue;
             }
             const pc::State &st = bs[sidx];
@@ -2550,34 +2556,47 @@ void render(Backend &b)
                             (cached_flags & pc::BATCH_SPRITE_2D);
 
             if (to_under) {
-                float x = (tc[0].at[0] + tc[1].at[0] + tc[2].at[0]) / 3.0F;
-                float y = (tc[0].at[1] + tc[1].at[1] + tc[2].at[1]) / 3.0F;
-
-                for (int k = 0; k < 3; k++) {
-                    place_bottom(tc[k], x > 320.0F, y > 240.0F, to[k]);
-                }
-                guard(to, 3, screen_safe);
-            } else {
-                if (play && (cached_flags & pc::BATCH_SPRITE_2D)) {
+                for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                    const pc::Vertex *tc = tbase[ti].corners;
+                    Corner *__restrict dst = to + ti * 3U;
                     float x = (tc[0].at[0] + tc[1].at[0] + tc[2].at[0]) / 3.0F;
                     float y = (tc[0].at[1] + tc[1].at[1] + tc[2].at[1]) / 3.0F;
-                    float ax = x < 640.0F / 3.0F ? 0.0F : x > 1280.0F / 3.0F ? 640.0F : 320.0F;
-                    float ay = y < 480.0F / 3.0F ? 0.0F : y > 960.0F / 3.0F ? 480.0F : 240.0F;
 
                     for (int k = 0; k < 3; k++) {
-                        pc::Vertex v = tc[k];
+                        place_bottom(tc[k], x > 320.0F, y > 240.0F, dst[k]);
+                    }
+                }
+                guard(to, vert_cnt, screen_safe);
+            } else {
+                if (play && (cached_flags & pc::BATCH_SPRITE_2D)) {
+                    for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                        const pc::Vertex *tc = tbase[ti].corners;
+                        Corner *__restrict dst = to + ti * 3U;
+                        float x = (tc[0].at[0] + tc[1].at[0] + tc[2].at[0]) / 3.0F;
+                        float y = (tc[0].at[1] + tc[1].at[1] + tc[2].at[1]) / 3.0F;
+                        float ax = x < 640.0F / 3.0F ? 0.0F : x > 1280.0F / 3.0F ? 640.0F : 320.0F;
+                        float ay = y < 480.0F / 3.0F ? 0.0F : y > 960.0F / 3.0F ? 480.0F : 240.0F;
 
-                        v.at[0] = ax + (v.at[0] - ax) * hud_scale;
-                        v.at[1] = ay + (v.at[1] - ay) * hud_scale;
-                        place(v, true, u.view, b.lens, b.camera, to[k]);
+                        for (int k = 0; k < 3; k++) {
+                            pc::Vertex v = tc[k];
+
+                            v.at[0] = ax + (v.at[0] - ax) * hud_scale;
+                            v.at[1] = ay + (v.at[1] - ay) * hud_scale;
+                            place(v, true, u.view, b.lens, b.camera, dst[k]);
+                        }
                     }
                 } else {
-                    for (int k = 0; k < 3; k++) {
-                        place(tc[k], true, u.view, b.lens, b.camera, to[k]);
+                    for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                        const pc::Vertex *tc = tbase[ti].corners;
+                        Corner *__restrict dst = to + ti * 3U;
+
+                        for (int k = 0; k < 3; k++) {
+                            place(tc[k], true, u.view, b.lens, b.camera, dst[k]);
+                        }
                     }
                 }
                 bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;
-                guard(to, 3, screen_safe, false, uv_bounded);
+                guard(to, vert_cnt, screen_safe, false, uv_bounded);
             }
             auto &list = to_under ? under : top;
             uint16_t &last_idx = to_under ? under_bstate : top_bstate;
@@ -2585,19 +2604,19 @@ void render(Backend &b)
             if (!list.empty() && list.back().first + list.back().count == sent &&
                 !(list.back().batch->state.flags & pc::BATCH_RESIDENT) &&
                 (sidx == last_idx || same_state_words(list.back().batch->state, st))) {
-                list.back().count += 3;
+                list.back().count += vert_cnt;
                 last_idx = sidx;
             } else {
                 pc::Batch nb;
 
                 nb.state = st;
                 nb.first = sent;
-                nb.count = 3;
+                nb.count = vert_cnt;
                 blend_batches.push_back(nb);
-                list.push_back(Placed{&blend_batches.back(), sent, 3});
+                list.push_back(Placed{&blend_batches.back(), sent, vert_cnt});
                 last_idx = sidx;
             }
-            sent += 3;
+            sent += vert_cnt;
         }
     }
     uint32_t drop = sent;

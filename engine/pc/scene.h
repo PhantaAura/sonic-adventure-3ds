@@ -115,8 +115,7 @@ struct BlendTriangle {
     uint32_t pool_idx;
     float own_z;
     uint16_t state_idx;
-    uint8_t screen;
-    uint8_t pad;
+    uint16_t count; /* bits 0..14: contiguous tri count at pool_idx; bit 15: screen */
 #else
     State state;
     Vertex corners[3];
@@ -207,6 +206,7 @@ public:
      * corner memory in one pass. */
     void finish_sort_only();
     static constexpr uint32_t BLEND_POOL_FRAME_BIT = 0x80000000U;
+    static constexpr uint16_t BLEND_SCREEN_BIT = 0x8000U;
     const std::vector<BlendTriangle> &blend_list() const { return blend_list_; }
     const std::vector<BlendVerts> &blend_verts() const { return blend_pool_verts_; }
     const std::vector<BlendVerts> &blend_frame_verts() const { return blend_frame_verts_; }
@@ -401,12 +401,21 @@ private:
     std::vector<BlendVerts> blend_pool_verts_;
     std::vector<BlendCenter> blend_pool_centers_;
     std::vector<BlendVerts> blend_frame_verts_;
+    uint32_t blend_tri_total_ = 0;
     uint16_t add_blend_state(const State &s);
     uint32_t push_frame_blend_verts(const Vertex v[3])
     {
         uint32_t idx = static_cast<uint32_t>(blend_frame_verts_.size());
 
         blend_frame_verts_.push_back(BlendVerts{{v[0], v[1], v[2]}});
+        return idx | BLEND_POOL_FRAME_BIT;
+    }
+    uint32_t push_frame_blend_quad(const Vertex v[6])
+    {
+        uint32_t idx = static_cast<uint32_t>(blend_frame_verts_.size());
+
+        blend_frame_verts_.push_back(BlendVerts{{v[0], v[1], v[2]}});
+        blend_frame_verts_.push_back(BlendVerts{{v[3], v[4], v[5]}});
         return idx | BLEND_POOL_FRAME_BIT;
     }
 #endif
@@ -441,6 +450,7 @@ private:
         uint64_t key;
         uint32_t runs, run_count;
         uint32_t blends, blend_count;
+        uint32_t blend_tris;
         uint32_t triangles, points;
         /* the matrix and light its corners were made under */
         float world[12], light[3];

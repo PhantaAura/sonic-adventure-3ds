@@ -2528,6 +2528,23 @@ struct part {
     struct reads drawn; /* by the open picture's first draw of it */
     int in_picture; /* TRUE once the open picture drew it */
     uint8_t unique_model; /* 1 when no other part shares this model pointer */
+#ifdef SA_3DS
+    /* Per-part static capture cache (never collides across parts): bypasses
+     * mesh_of(), materials_named(), and matlist_memos on unchanged stage chunks. */
+    uint8_t fast_mesh_ok;
+    uint8_t fast_list_ok;
+    uint8_t fast_has_normals;
+    uint16_t fast_mat_count;
+    uint16_t fast_nb_meshset;
+    uint32_t fast_nb_point;
+    uint32_t fast_mesh_slot;
+    uint32_t fast_list_slot;
+    uint32_t fast_tex_gen;
+    uint32_t fast_mats_hash;
+    const NJS_TEXLIST *fast_texlist;
+    const NJS_MATERIAL *fast_mats;
+    float fast_center[4];
+#endif
 };
 static struct part parts[SCENE_PARTS];
 static uint32_t part_heads[SCENE_PARTS]; /* a chain's first part, from 1 */
@@ -2845,10 +2862,20 @@ static void parts_settle(int kept)
 
         part->in_picture = 0;
         if (kept) {
-            part->reads.mesh = table_hold(&meshes, part->drawn.mesh);
-            part->reads.list = table_hold(&lists, part->drawn.list);
-            table_release(&meshes, before.mesh);
-            table_release(&lists, before.list);
+            if (part->drawn.mesh != before.mesh) {
+                part->reads.mesh = table_hold(&meshes, part->drawn.mesh);
+                table_release(&meshes, before.mesh);
+#ifdef SA_3DS
+                part->fast_mesh_ok = 0;
+#endif
+            }
+            if (part->drawn.list != before.list) {
+                part->reads.list = table_hold(&lists, part->drawn.list);
+                table_release(&lists, before.list);
+#ifdef SA_3DS
+                part->fast_list_ok = 0;
+#endif
+            }
         }
     }
     parts_drawn_count = 0;
@@ -2914,6 +2941,10 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
 #endif
 
     if (mode == SA_SHADE_PALETTE) {
+#ifdef SA_3DS
+        palettes_drawn(state.palette, 0, 0);
+        sa3ds_ticks_model_parts[7]++;
+#else
         /* specular as model_draw finds it, by the first meshset's material,
          * where the draw reads the palette after its own. without materials
          * to tell, both. unlit offsets are only read by textured unlit
@@ -2945,8 +2976,6 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
             }
         }
         palettes_drawn(state.palette, unlit_points, specular);
-#ifdef SA_3DS
-        sa3ds_ticks_model_parts[7]++;
 #endif
     }
 #ifdef SA_3DS
@@ -2964,12 +2993,126 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
 #ifdef SA_3DS
     t2 = CAPTURE_TICK();
     sa3ds_ticks_model_parts[1] += t2 - t1;
+    /* Fast static-part bypass for world_land_draw: pinned part->reads.mesh and
+     * part->reads.list skip mesh_of(), materials_named(), matlist_memos, and
+     * shade_of() on unchanged stage geometry (re-validating every 64 frames). */
+    int part_fast_hit = 0;
+    if (part != NULL && mode == SA_SHADE_PALETTE && !attrs->constant &&
+        model->mats != NULL && part->fast_mesh_ok && part->fast_list_ok &&
+        (((picture_number + (uint32_t)(part - parts)) & 63U) != 0) &&
+        part->fast_nb_point == (uint32_t)model->nbPoint &&
+        part->fast_nb_meshset == model->nbMeshset &&
+        part->fast_has_normals == (model->normals != NULL ? 1U : 0U) &&
+        part->fast_tex_gen == matlist_tex_gen &&
+        part->fast_texlist == state.texlist &&
+        part->fast_mats == model->mats &&
+        memcmp(&model->center, part->fast_center, 16) == 0) {
+        const uint32_t *mw = (const uint32_t *)model->mats;
+        const uint32_t nw = (uint32_t)part->fast_mat_count * (sizeof(NJS_MATERIAL) / 4);
+        uint32_t mh = 2166136261U;
+
+        for (uint32_t wi = 0; wi < nw; wi++) {
+            mh = (mh ^ mw[wi]) * 16777619U;
+        }
+        if (mh == part->fast_mats_hash &&
+            part->fast_mesh_slot < TABLE_SLOTS &&
+            meshes.keys[part->fast_mesh_slot] == part->reads.mesh &&
+            part->fast_list_slot < TABLE_SLOTS &&
+            lists.keys[part->fast_list_slot] == part->reads.list) {
+            uint32_t ms = part->fast_mesh_slot;
+            uint32_t ls = part->fast_list_slot;
+
+            if (meshes.used[ms] != picture_number) {
+                meshes.used[ms] = picture_number;
+                meshes.again[ms] = 1;
+            }
+            if (lists.used[ls] != picture_number) {
+                lists.used[ls] = picture_number;
+                lists.again[ls] = 1;
+            }
+            draw.mesh = meshes.ids[ms];
+            draw.materials = lists.ids[ls];
+            reads.mesh = part->reads.mesh;
+            reads.list = part->reads.list;
+            draw.tint = argb_cached(&state.material);
+            /* Reuse shade within one land task run when palette/isp/tsp/light match. */
+            static uint32_t ls_run = UINT32_MAX, ls_isp, ls_tsp, ls_id;
+            static uint8_t ls_pal;
+            static float ls_light[3];
+
+            if (ls_run == task_runs && ls_pal == state.palette &&
+                ls_isp == state.isp && ls_tsp == state.tsp &&
+                ls_light[0] == sa1_live_light.x &&
+                ls_light[1] == sa1_live_light.y &&
+                ls_light[2] == sa1_live_light.z) {
+                draw.shade = ls_id;
+            } else {
+                const float *v = _nj_view_matrix_;
+                const float lx = sa1_live_light.x, ly = sa1_live_light.y, lz = sa1_live_light.z;
+                sa_shade sh = {.mode = SA_SHADE_PALETTE};
+
+                for (int j = 0; j < 3; j++) {
+                    sh.light[j] = v[4 * j] * lx + v[4 * j + 1] * ly + v[4 * j + 2] * lz;
+                }
+                sh.palette = state.palette;
+                sh.depth = (uint8_t)((state.isp & ISP_DEPTH) >> ISP_DEPTH_SHIFT);
+                sh.fog = (uint8_t)((state.tsp & TSP_FOG) >> TSP_FOG_SHIFT);
+                sh.flags = state.isp & ISP_Z_WRITE_DISABLE ? SA_SHADE_NO_DEPTH_WRITE : 0;
+                draw.shade = shade_of(sh);
+                ls_run = task_runs;
+                ls_pal = state.palette;
+                ls_isp = state.isp;
+                ls_tsp = state.tsp;
+                ls_light[0] = lx;
+                ls_light[1] = ly;
+                ls_light[2] = lz;
+                ls_id = draw.shade;
+            }
+            part_fast_hit = 1;
+        }
+    }
+    if (!part_fast_hit)
 #endif
     if (!model_draw(model, mode, &state, &draw, &reads)) {
         picture_lost++;
         return;
     }
 #ifdef SA_3DS
+    else if (part != NULL && mode == SA_SHADE_PALETTE && !attrs->constant &&
+             model->mats != NULL) {
+        uint32_t memo = mesh_memo_slot(model);
+        uint32_t mc = materials_named(model);
+
+        if (mesh_memos[memo].model == model && !mesh_memos[memo].moved &&
+            mesh_memos[memo].stable >= 2 && mc > 0 && mc <= 32 &&
+            reads.mesh == part->reads.mesh && reads.list == part->reads.list) {
+            uint32_t mslot = table_find(&meshes, reads.mesh);
+            uint32_t lslot = table_find(&lists, reads.list);
+
+            if (meshes.keys[mslot] == reads.mesh && lists.keys[lslot] == reads.list) {
+                const uint32_t *mw = (const uint32_t *)model->mats;
+                const uint32_t nw = mc * (sizeof(NJS_MATERIAL) / 4);
+                uint32_t mh = 2166136261U;
+
+                for (uint32_t wi = 0; wi < nw; wi++) {
+                    mh = (mh ^ mw[wi]) * 16777619U;
+                }
+                part->fast_mesh_slot = mslot;
+                part->fast_list_slot = lslot;
+                part->fast_nb_point = (uint32_t)model->nbPoint;
+                part->fast_nb_meshset = model->nbMeshset;
+                part->fast_has_normals = model->normals != NULL ? 1U : 0U;
+                part->fast_mat_count = (uint16_t)mc;
+                part->fast_tex_gen = matlist_tex_gen;
+                part->fast_texlist = state.texlist;
+                part->fast_mats = model->mats;
+                part->fast_mats_hash = mh;
+                memcpy(part->fast_center, &model->center, 16);
+                part->fast_mesh_ok = 1;
+                part->fast_list_ok = 1;
+            }
+        }
+    }
     t3 = CAPTURE_TICK();
     sa3ds_ticks_model_parts[2] += t3 - t2;
 #endif
