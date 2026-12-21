@@ -1924,21 +1924,49 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
 
             if (gl_q != 0 || gr_q != 0) {
                 if (pcm != nullptr) {
-                    for (uint32_t k = 0; k < count; k++) {
+                    uint32_t k = 0;
+
+                    while (k < count) {
                         if (pos >= loop_end_fp) {
                             pos -= loop_len_fp;
                             while (pos >= loop_end_fp) {
                                 pos -= loop_len_fp;
                             }
                         }
-                        uint32_t at = pos >> 15;
-                        int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
-                        int32_t a = pcm[at];
-                        int32_t x = a + (((pcm[at + 1] - a) * frac) >> 15);
+                        uint32_t chunk = count - k;
 
-                        left[k] += (x * gl_q) >> ACC_SHIFT;
-                        right[k] += (x * gr_q) >> ACC_SHIFT;
-                        pos += adv;
+                        if (adv != 0 && pos + adv * chunk >= loop_end_fp) {
+                            chunk = (loop_end_fp - 1U - pos) / adv + 1U;
+                            if (chunk > count - k) {
+                                chunk = count - k;
+                            }
+                        }
+                        uint32_t end_k = k + chunk;
+
+                        if (gl_q == gr_q) {
+                            for (; k < end_k; k++) {
+                                uint32_t at = pos >> 15;
+                                int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                                int32_t a = pcm[at];
+                                int32_t x = a + (((pcm[at + 1] - a) * frac) >> 15);
+                                int32_t m = (x * gl_q) >> ACC_SHIFT;
+
+                                left[k] += m;
+                                right[k] += m;
+                                pos += adv;
+                            }
+                        } else {
+                            for (; k < end_k; k++) {
+                                uint32_t at = pos >> 15;
+                                int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                                int32_t a = pcm[at];
+                                int32_t x = a + (((pcm[at + 1] - a) * frac) >> 15);
+
+                                left[k] += (x * gl_q) >> ACC_SHIFT;
+                                right[k] += (x * gr_q) >> ACC_SHIFT;
+                                pos += adv;
+                            }
+                        }
                     }
                 } else if (fast_pcm16) {
                     const auto *__restrict p16 =
@@ -2462,6 +2490,11 @@ void Sound::stream_block(Stream &s, int32_t *__restrict left, int32_t *__restric
     const uint32_t limit = s.loops ? s.loop_end : s.samples;
     const int16_t *blk0 = s.block[0];
     const int16_t *blk1 = s.block[right_channel];
+    uint32_t s_next = s.next;
+    uint32_t blk_at = s.block_at;
+    uint32_t blk_end = (blk_at != ~0U && s_next >= blk_at && s_next < limit)
+                           ? (blk_at + ADX_CODES < limit ? blk_at + ADX_CODES : limit)
+                           : 0U;
 
     for (; k < count; k++) {
         int32_t frac15 = static_cast<int32_t>((pos_fp >> 9) & 0x7fffU);
@@ -2482,24 +2515,23 @@ void Sound::stream_block(Stream &s, int32_t *__restrict left, int32_t *__restric
             pos_fp -= (1U << 24);
             cur0 = fol0;
             cur1 = fol1;
-            s.current[0] = s.following[0];
-            s.current[1] = s.following[1];
             if (s.ending) {
+                s.current[0] = static_cast<int16_t>(cur0);
+                s.current[1] = static_cast<int16_t>(cur1);
+                s.next = s_next;
                 s.playing = false;
                 s.position = static_cast<double>(pos_fp) * (1.0 / 16777216.0);
                 return;
             }
-            if (s.next < limit && s.block_at != ~0U &&
-                s.next >= s.block_at && s.next < s.block_at + ADX_CODES) {
-                uint32_t bi = s.next - s.block_at;
+            if (s_next < blk_end) {
+                uint32_t bi = s_next - blk_at;
                 fol0 = blk0[bi];
                 fol1 = blk1[bi];
-                s.following[0] = static_cast<int16_t>(fol0);
-                if (right_channel != 0) {
-                    s.following[1] = static_cast<int16_t>(fol1);
-                }
-                s.next++;
+                s_next++;
             } else {
+                s.current[0] = static_cast<int16_t>(cur0);
+                s.current[1] = static_cast<int16_t>(cur1);
+                s.next = s_next;
                 s.ending = !stream_take(s, s.following);
                 if (s.ending) {
                     s.following[0] = s.current[0];
@@ -2507,9 +2539,19 @@ void Sound::stream_block(Stream &s, int32_t *__restrict left, int32_t *__restric
                 }
                 fol0 = s.following[0];
                 fol1 = s.following[right_channel];
+                s_next = s.next;
+                blk_at = s.block_at;
+                blk_end = (blk_at != ~0U && s_next >= blk_at && s_next < limit)
+                              ? (blk_at + ADX_CODES < limit ? blk_at + ADX_CODES : limit)
+                              : 0U;
             }
         }
     }
+    s.current[0] = static_cast<int16_t>(cur0);
+    s.current[1] = static_cast<int16_t>(cur1);
+    s.following[0] = static_cast<int16_t>(fol0);
+    s.following[1] = static_cast<int16_t>(fol1);
+    s.next = s_next;
     s.position = static_cast<double>(pos_fp) * (1.0 / 16777216.0);
 }
 
@@ -2593,9 +2635,11 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
                 stream_block(s, left, right, n);
             }
         }
+        uint32_t *out32 = reinterpret_cast<uint32_t *>(out + 2 * f);
         for (uint32_t k = 0; k < n; k++) {
-            out[2 * (f + k)] = static_cast<int16_t>(clamp16(left[k] >> OUT_SHIFT));
-            out[2 * (f + k) + 1] = static_cast<int16_t>(clamp16(right[k] >> OUT_SHIFT));
+            uint32_t lo = static_cast<uint16_t>(clamp16(left[k] >> OUT_SHIFT));
+            uint32_t hi = static_cast<uint16_t>(clamp16(right[k] >> OUT_SHIFT));
+            out32[k] = lo | (hi << 16);
         }
         sa3ds_mix_frames += n;
         f += n;

@@ -130,8 +130,9 @@ struct BlendTriangle {
  * that sorts in that order: the screen's after the rest, within each the
  * greater z first, and in a tie the lesser index. -0 counts as +0; a z
  * that is no number must already be taken as -infinity */
-inline uint64_t blend_order_key(float z, uint32_t at, bool screen)
+inline uint64_t blend_order_key(float z, uint32_t at, bool screen, uint16_t state_idx = 0)
 {
+    (void)state_idx;
     float zero_folded = z == 0.0F ? 0.0F : z;
     uint32_t bits;
 
@@ -205,8 +206,10 @@ public:
      * backend reads blend_list() in blend_keys() order directly into linear
      * corner memory in one pass. */
     void finish_sort_only();
+    static constexpr uint32_t BLEND_POOL_FRAME_BIT = 0x80000000U;
     const std::vector<BlendTriangle> &blend_list() const { return blend_list_; }
     const std::vector<BlendVerts> &blend_verts() const { return blend_pool_verts_; }
+    const std::vector<BlendVerts> &blend_frame_verts() const { return blend_frame_verts_; }
     const std::vector<State> &blend_states() const { return blend_states_; }
     const std::vector<uint64_t> &blend_keys() const { return blend_keys_; }
 #endif
@@ -392,22 +395,19 @@ private:
     std::vector<Batch> batches_;
     std::vector<BlendTriangle> blend_list_;
 #ifdef SA_3DS
+    static constexpr uint32_t BLEND_STATE_HASH_SIZE = 256;
     std::vector<State> blend_states_, last_blend_states_;
+    uint16_t blend_state_hash_[BLEND_STATE_HASH_SIZE]{};
     std::vector<BlendVerts> blend_pool_verts_;
     std::vector<BlendCenter> blend_pool_centers_;
+    std::vector<BlendVerts> blend_frame_verts_;
     uint16_t add_blend_state(const State &s);
-    uint32_t push_blend_verts(const Vertex v[3])
+    uint32_t push_frame_blend_verts(const Vertex v[3])
     {
-        uint32_t idx = static_cast<uint32_t>(blend_pool_verts_.size());
+        uint32_t idx = static_cast<uint32_t>(blend_frame_verts_.size());
 
-        blend_pool_verts_.push_back(BlendVerts{{v[0], v[1], v[2]}});
-        const float third = 1.0F / 3.0F;
-
-        blend_pool_centers_.push_back(BlendCenter{
-            (v[0].at[0] + v[1].at[0] + v[2].at[0]) * third,
-            (v[0].at[1] + v[1].at[1] + v[2].at[1]) * third,
-            (v[0].at[2] + v[1].at[2] + v[2].at[2]) * third});
-        return idx;
+        blend_frame_verts_.push_back(BlendVerts{{v[0], v[1], v[2]}});
+        return idx | BLEND_POOL_FRAME_BIT;
     }
 #endif
     /* the blend list's order keys, one a triangle (blend_order_key):

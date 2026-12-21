@@ -694,9 +694,10 @@ void Scene::begin(const sa_picture &picture)
         placings_.clear();
         keys_.clear();
 #ifdef SA_3DS
-        /* Cap persistent blend vertex pool at ~1.7 MB (20480 tris). When it
-         * wraps, invalidate replay for one frame so no stale pool_idx survives. */
-        if (blend_pool_verts_.size() > 20480) {
+        /* Cap persistent blend vertex pool (reusable draws only) at ~1.3 MB.
+         * Transient sprites/triangles live in blend_frame_verts_ and never
+         * pollute this pool. */
+        if (blend_pool_verts_.size() > 16384) {
             blend_pool_verts_.clear();
             blend_pool_centers_.clear();
             last_blend_list_.clear();
@@ -733,6 +734,8 @@ void Scene::begin(const sa_picture &picture)
     blend_list_.clear();
 #ifdef SA_3DS
     blend_states_.clear();
+    blend_frame_verts_.clear();
+    memset(blend_state_hash_, 0, sizeof blend_state_hash_);
 #endif
     if (picture.back[0] != picture.back[1] ||
         picture.back[0] != picture.back[2]) {
@@ -906,13 +909,36 @@ void Scene::draw(const sa_draw &d, const MeshView &mesh,
 #ifdef SA_3DS
 uint16_t Scene::add_blend_state(const State &s)
 {
+    uint32_t w[5];
+
+    memcpy(w, &s, sizeof w);
+    uint32_t h = (w[0] ^ (w[1] * 2654435761U) ^ (w[2] * 2246822519U) ^ w[3] ^ w[4]);
+    uint32_t slot = (h ^ (h >> 16)) & (BLEND_STATE_HASH_SIZE - 1);
+
+    for (uint32_t probe = 0; probe < 8; probe++) {
+        uint16_t idx = blend_state_hash_[(slot + probe) & (BLEND_STATE_HASH_SIZE - 1)];
+
+        if (idx == 0) {
+            uint16_t out = static_cast<uint16_t>(blend_states_.size());
+
+            blend_states_.push_back(s);
+            if (out < UINT16_MAX) {
+                blend_state_hash_[(slot + probe) & (BLEND_STATE_HASH_SIZE - 1)] =
+                    static_cast<uint16_t>(out + 1U);
+            }
+            return out;
+        }
+        if (same_state(blend_states_[idx - 1U], s)) {
+            return static_cast<uint16_t>(idx - 1U);
+        }
+    }
     if (!blend_states_.empty() && same_state(blend_states_.back(), s)) {
         return static_cast<uint16_t>(blend_states_.size() - 1);
     }
-    uint16_t idx = static_cast<uint16_t>(blend_states_.size());
+    uint16_t out = static_cast<uint16_t>(blend_states_.size());
 
     blend_states_.push_back(s);
-    return idx;
+    return out;
 }
 
 /* the resident draws take most of a picture's corners, so its own vertex
@@ -1868,15 +1894,21 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
 #ifdef SA_3DS
         uint16_t blend_state_idx = blended ? add_blend_state(state) : 0;
         uint32_t pool_first = 0;
+        const bool pool_persistent = (key != 0);
 #endif
 
         if (blended) {
             const uint32_t tri_n = corner_count / 3;
             blend_list_.resize(blend_list_.size() + tri_n);
 #ifdef SA_3DS
-            pool_first = static_cast<uint32_t>(blend_pool_verts_.size());
-            blend_pool_verts_.resize(pool_first + tri_n);
-            blend_pool_centers_.resize(pool_first + tri_n);
+            if (pool_persistent) {
+                pool_first = static_cast<uint32_t>(blend_pool_verts_.size());
+                blend_pool_verts_.resize(pool_first + tri_n);
+                blend_pool_centers_.resize(pool_first + tri_n);
+            } else {
+                pool_first = static_cast<uint32_t>(blend_frame_verts_.size());
+                blend_frame_verts_.resize(pool_first + tri_n);
+            }
 #endif
             if (points > 0 && points <= corner_count / 2) {
                 if (!have_point_z) {
@@ -1898,7 +1930,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         }
         for (uint32_t c = 0; c + 2 < head.corners; c += 3) {
 #ifdef SA_3DS
-            Vertex *tri = blended ? blend_pool_verts_[pool_first + c / 3].corners
+            Vertex *tri = blended ? (pool_persistent
+                                         ? blend_pool_verts_[pool_first + c / 3].corners
+                                         : blend_frame_verts_[pool_first + c / 3].corners)
                                   : vertices_.data() + run_first + c;
 #else
             Vertex *tri = blended ? blend_list_[blend_first + c / 3].corners
@@ -1993,14 +2027,18 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                 BlendTriangle &t = blend_list_[blend_first + ti];
 
 #ifdef SA_3DS
-                const uint32_t pidx = pool_first + ti;
-                const float third = 1.0F / 3.0F;
-                BlendCenter &ctr = blend_pool_centers_[pidx];
+                if (pool_persistent) {
+                    const uint32_t pidx = pool_first + ti;
+                    const float third = 1.0F / 3.0F;
+                    BlendCenter &ctr = blend_pool_centers_[pidx];
 
-                ctr.x = (tri[0].at[0] + tri[1].at[0] + tri[2].at[0]) * third;
-                ctr.y = (tri[0].at[1] + tri[1].at[1] + tri[2].at[1]) * third;
-                ctr.z = (tri[0].at[2] + tri[1].at[2] + tri[2].at[2]) * third;
-                t.pool_idx = pidx;
+                    ctr.x = (tri[0].at[0] + tri[1].at[0] + tri[2].at[0]) * third;
+                    ctr.y = (tri[0].at[1] + tri[1].at[1] + tri[2].at[1]) * third;
+                    ctr.z = (tri[0].at[2] + tri[1].at[2] + tri[2].at[2]) * third;
+                    t.pool_idx = pidx;
+                } else {
+                    t.pool_idx = (pool_first + ti) | BLEND_POOL_FRAME_BIT;
+                }
                 t.state_idx = blend_state_idx;
                 t.screen = 0;
                 t.pad = 0;
@@ -2176,8 +2214,8 @@ void Scene::placed(const sa_sprite &s, uint32_t texture)
         uint16_t sidx = add_blend_state(state);
         uint8_t scr = screen ? 1 : 0;
 
-        blend_list_.push_back(BlendTriangle{push_blend_verts(&tris[0]), z, sidx, scr, 0});
-        blend_list_.push_back(BlendTriangle{push_blend_verts(&tris[3]), z, sidx, scr, 0});
+        blend_list_.push_back(BlendTriangle{push_frame_blend_verts(&tris[0]), z, sidx, scr, 0});
+        blend_list_.push_back(BlendTriangle{push_frame_blend_verts(&tris[3]), z, sidx, scr, 0});
 #else
         blend_list_.push_back(
             BlendTriangle{state, {tris[0], tris[1], tris[2]}, z, z, screen});
@@ -2256,7 +2294,7 @@ void Scene::placed(const sa_triangles &t, const sa_point *points,
 #ifdef SA_3DS
             uint16_t sidx = add_blend_state(state);
             blend_list_.push_back(
-                BlendTriangle{push_blend_verts(tri), z, sidx, static_cast<uint8_t>(screen ? 1 : 0), 0});
+                BlendTriangle{push_frame_blend_verts(tri), z, sidx, static_cast<uint8_t>(screen ? 1 : 0), 0});
 #else
             blend_list_.push_back(
                 BlendTriangle{state, {tri[0], tri[1], tri[2]}, z, z, screen});
@@ -2351,8 +2389,8 @@ void Scene::lines(const sa_triangles &t, const sa_point *points,
             float z = (view[0][2] + view[1][2]) / 2.0F;
 #ifdef SA_3DS
             uint16_t sidx = add_blend_state(screen);
-            blend_list_.push_back(BlendTriangle{push_blend_verts(&tris[0]), z, sidx, 0, 0});
-            blend_list_.push_back(BlendTriangle{push_blend_verts(&tris[3]), z, sidx, 0, 0});
+            blend_list_.push_back(BlendTriangle{push_frame_blend_verts(&tris[0]), z, sidx, 0, 0});
+            blend_list_.push_back(BlendTriangle{push_frame_blend_verts(&tris[3]), z, sidx, 0, 0});
 #else
             blend_list_.push_back(BlendTriangle{
                 screen, {tris[0], tris[1], tris[2]}, z, z, false});
@@ -2401,7 +2439,8 @@ void Scene::finish_sort_only()
             const BlendTriangle &t = blend_list_[i];
             float z = t.screen || by_own ? t.own_z : 0.0F;
 
-            blend_keys_[i] = blend_order_key(z == z ? z : -INFINITY, i, t.screen != 0);
+            blend_keys_[i] =
+                blend_order_key(z == z ? z : -INFINITY, i, t.screen != 0, t.state_idx);
         }
         std::sort(blend_keys_.begin(), blend_keys_.end());
         return;
@@ -2500,8 +2539,10 @@ void Scene::finish()
     if (blend_ == SA_PC_BLEND_PIXEL) {
         for (const BlendTriangle &t : blend_list_) {
 #ifdef SA_3DS
-            add(vertices_, batches_, blend_states_[t.state_idx],
-                blend_pool_verts_[t.pool_idx].corners, 3);
+            const Vertex *vc = (t.pool_idx & BLEND_POOL_FRAME_BIT)
+                                   ? blend_frame_verts_[t.pool_idx & 0x7fffffffU].corners
+                                   : blend_pool_verts_[t.pool_idx].corners;
+            add(vertices_, batches_, blend_states_[t.state_idx], vc, 3);
 #else
             add(vertices_, batches_, t.state, t.corners, 3);
 #endif
@@ -2678,7 +2719,10 @@ void Scene::finish()
                 have_cur = true;
             }
 #ifdef SA_3DS
-            memcpy(out_v, blend_pool_verts_[t.pool_idx].corners, 3 * sizeof(Vertex));
+            const Vertex *vc = (t.pool_idx & BLEND_POOL_FRAME_BIT)
+                                   ? blend_frame_verts_[t.pool_idx & 0x7fffffffU].corners
+                                   : blend_pool_verts_[t.pool_idx].corners;
+            memcpy(out_v, vc, 3 * sizeof(Vertex));
 #else
             memcpy(out_v, t.corners, 3 * sizeof(Vertex));
 #endif

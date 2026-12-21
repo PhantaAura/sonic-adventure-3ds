@@ -197,6 +197,7 @@ struct Corner {
 struct Texture {
     C3D_Tex tex;
     bool live = false;
+    uint8_t burst_ok = 0;
     uint32_t last_sample = UINT32_MAX;
     sa3ds_texture_commands commands;
 };
@@ -1386,12 +1387,17 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                     }
                     Texture &nt = b.textures[ns.texture - 1];
 
-                    if (!nt.live || nt.tex.data == nullptr || nt.tex.data != nt.commands.data ||
-                        nt.commands.words[1] != b_w1 ||
-                        nt.commands.words[7] != b_w7 ||
-                        nt.commands.words[0] != nt.tex.border ||
-                        nt.commands.words[2] != nt.tex.dim ||
-                        nt.commands.words[4] != nt.tex.lodParam) {
+                    if (!nt.burst_ok) {
+                        if (!nt.live || nt.tex.data == nullptr ||
+                            nt.tex.data != nt.commands.data ||
+                            nt.commands.words[0] != nt.tex.border ||
+                            nt.commands.words[2] != nt.tex.dim ||
+                            nt.commands.words[4] != nt.tex.lodParam) {
+                            break;
+                        }
+                        nt.burst_ok = 1;
+                    }
+                    if (nt.commands.words[1] != b_w1 || nt.commands.words[7] != b_w7) {
                         break;
                     }
                     if (ns.sample != nt.last_sample) {
@@ -2251,6 +2257,8 @@ void render(Backend &b)
     for (uint32_t index : b.dying_textures) {
         C3D_TexDelete(&b.textures[index - 1].tex);
         b.textures[index - 1].live = false;
+        b.textures[index - 1].burst_ok = 0;
+        b.textures[index - 1].last_sample = UINT32_MAX;
         b.free_textures.push_back(index);
     }
     b.dying_textures.clear();
@@ -2282,34 +2290,44 @@ void render(Backend &b)
      * turns it on; by default the batches keep the scene's order */
     static std::vector<const pc::Batch *> order;
     size_t run = 0;
-    /* only batches that write depth, where depth decides what covers: one
-     * that writes none, a decal and an offset surface lean on the draws'
-     * order, and keep it */
+    /* Sort depth-writing non-decal opaque runs by (resident, texture, state)
+     * so resident models sharing a texture bind it once and stay in one tight
+     * burst. BATCH_OFFSET is excluded from the blocker because 3DS does not
+     * render specular offset colors; hardware Z-buffer keeps exact visibility. */
     auto sortable = [](const pc::Batch &batch) {
-        return (batch.state.flags & (pc::BATCH_SCREEN | pc::BATCH_DECAL | pc::BATCH_OFFSET)) == 0 &&
+        return (batch.state.flags & (pc::BATCH_SCREEN | pc::BATCH_DECAL)) == 0 &&
                (batch.state.flags & pc::BATCH_OPAQUE) != 0 && !batch.state.blend &&
                batch.state.depth_write;
     };
     auto end_run = [&]() {
-        std::stable_sort(order.begin() + run, order.end(),
-                         [](const pc::Batch *x, const pc::Batch *y) {
-                             /* the resident draws together, under one shader */
-                             uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
-                             uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
+        if (order.size() - run > 1) {
+            std::stable_sort(order.begin() + run, order.end(),
+                             [](const pc::Batch *x, const pc::Batch *y) {
+                                 uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
+                                 uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
 
-                             if (rx != ry) {
-                                 return rx > ry;
-                             }
-                             if (x->state.texture != y->state.texture) {
-                                 return x->state.texture < y->state.texture;
-                             }
-                             return memcmp(&x->state, &y->state, sizeof x->state) < 0;
-                         });
+                                 if (rx != ry) {
+                                     return rx > ry;
+                                 }
+                                 if (x->state.texture != y->state.texture) {
+                                     return x->state.texture < y->state.texture;
+                                 }
+                                 if (x->state.flags != y->state.flags) {
+                                     return x->state.flags < y->state.flags;
+                                 }
+                                 if (x->state.cull != y->state.cull) {
+                                     return x->state.cull < y->state.cull;
+                                 }
+                                 return x->state.sample < y->state.sample;
+                             });
+        }
         run = order.size();
     };
 
     order.clear();
-    if (sa3ds_batch_sort) {
+    const bool do_batch_sort = sa3ds_batch_sort && batches.size() > 1;
+    if (do_batch_sort) {
+        order.reserve(batches.size());
         for (const pc::Batch &batch : batches) {
             if (!sortable(batch)) {
                 end_run();
@@ -2322,9 +2340,9 @@ void render(Backend &b)
         end_run();
     }
     b.geometry_dropped_batches = 0;
-    const size_t batch_total = sa3ds_batch_sort ? order.size() : batches.size();
+    const size_t batch_total = do_batch_sort ? order.size() : batches.size();
     for (size_t bi = 0; bi < batch_total; bi++) {
-        const pc::Batch &batch = sa3ds_batch_sort ? *order[bi] : batches[bi];
+        const pc::Batch &batch = do_batch_sort ? *order[bi] : batches[bi];
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
         if (batch.state.flags & pc::BATCH_RESIDENT) {
@@ -2427,6 +2445,7 @@ void render(Backend &b)
     static std::vector<pc::Batch> blend_batches;
     const auto &blends = b.scene.blend_list();
     const auto &bverts = b.scene.blend_verts();
+    const auto &bfverts = b.scene.blend_frame_verts();
     const auto &bstates = b.scene.blend_states();
     const auto &bkeys = b.scene.blend_keys();
 
@@ -2437,6 +2456,7 @@ void render(Backend &b)
         const float hud_scale = sa3ds_hud_scale / 100.0F;
         const pc::BlendTriangle *bl = blends.data();
         const pc::BlendVerts *bv = bverts.data();
+        const pc::BlendVerts *bfv = bfverts.data();
         const pc::State *bs = bstates.data();
         const uint64_t *bk = bkeys.data();
         const size_t bn = bkeys.size();
@@ -2444,15 +2464,17 @@ void render(Backend &b)
         uint16_t cached_sidx = UINT16_MAX;
         uint32_t cached_flags = 0;
         constexpr uint32_t BOUNDED_BOTH = pc::BATCH_BOUNDED_WORLD | pc::BATCH_BOUNDED_UV;
+        constexpr uint32_t FRAME_BIT = pc::Scene::BLEND_POOL_FRAME_BIT;
 
         for (size_t bi = 0; bi < bn; bi++) {
             if (bi + 2 < bn) {
-                const uint32_t next_pidx =
-                    bl[static_cast<uint32_t>(bk[bi + 2]) & 0x7fffffffU].pool_idx;
-                __builtin_prefetch(&bv[next_pidx], 0, 0);
+                const uint32_t np = bl[static_cast<uint32_t>(bk[bi + 2]) & 0x7fffffffU].pool_idx;
+                __builtin_prefetch((np & FRAME_BIT) ? &bfv[np & 0x7fffffffU] : &bv[np], 0, 0);
             }
             const pc::BlendTriangle &t = bl[static_cast<uint32_t>(bk[bi]) & 0x7fffffffU];
-            const pc::Vertex *tc = bv[t.pool_idx].corners;
+            const pc::Vertex *tc =
+                (t.pool_idx & FRAME_BIT) ? bfv[t.pool_idx & 0x7fffffffU].corners
+                                         : bv[t.pool_idx].corners;
             const uint16_t sidx = t.state_idx;
 
             if (sidx != cached_sidx) {
@@ -2470,17 +2492,30 @@ void render(Backend &b)
             Corner *__restrict to = &b.corners[sent];
 
             if ((cached_flags & pc::BATCH_SCREEN) == 0) {
-                for (int k = 0; k < 3; k++) {
-                    const pc::Vertex &v = tc[k];
+                const float one = 1.0F;
+                const pc::Vertex &v0 = tc[0], &v1 = tc[1], &v2 = tc[2];
 
-                    to[k].at[0] = v.at[0] - cx;
-                    to[k].at[1] = v.at[1] - cy;
-                    to[k].at[2] = v.at[2] - cz;
-                    to[k].at[3] = 1.0F;
-                    to[k].uv[0] = v.uv[0];
-                    to[k].uv[1] = v.uv[1];
-                    to[k].color = v.base;
-                }
+                to[0].at[0] = v0.at[0] - cx;
+                to[0].at[1] = v0.at[1] - cy;
+                to[0].at[2] = v0.at[2] - cz;
+                to[0].at[3] = one;
+                to[0].uv[0] = v0.uv[0];
+                to[0].uv[1] = v0.uv[1];
+                to[0].color = v0.base;
+                to[1].at[0] = v1.at[0] - cx;
+                to[1].at[1] = v1.at[1] - cy;
+                to[1].at[2] = v1.at[2] - cz;
+                to[1].at[3] = one;
+                to[1].uv[0] = v1.uv[0];
+                to[1].uv[1] = v1.uv[1];
+                to[1].color = v1.base;
+                to[2].at[0] = v2.at[0] - cx;
+                to[2].at[1] = v2.at[1] - cy;
+                to[2].at[2] = v2.at[2] - cz;
+                to[2].at[3] = one;
+                to[2].uv[0] = v2.uv[0];
+                to[2].uv[1] = v2.uv[1];
+                to[2].color = v2.base;
                 if (!bounded_camera || (cached_flags & BOUNDED_BOTH) != BOUNDED_BOTH) {
                     bool positions_bounded = bounded_camera && (cached_flags & pc::BATCH_BOUNDED_WORLD);
                     bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;
