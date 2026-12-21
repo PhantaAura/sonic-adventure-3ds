@@ -101,11 +101,19 @@ struct ResidentHost {
  * own, for finish()'s sort. the sort puts screen triangles over the rest,
  * ordered by own_z */
 struct BlendTriangle {
+#ifdef SA_3DS
+    Vertex corners[3];
+    float own_z;
+    uint16_t state_idx;
+    uint8_t screen;
+    uint8_t pad;
+#else
     State state;
     Vertex corners[3];
     float draw_z;
     float own_z;
     bool screen;
+#endif
 };
 
 /* a blend triangle's place in the order finish draws them, as a number
@@ -188,6 +196,7 @@ public:
      * corner memory in one pass. */
     void finish_sort_only();
     const std::vector<BlendTriangle> &blend_list() const { return blend_list_; }
+    const std::vector<State> &blend_states() const { return blend_states_; }
     const std::vector<uint64_t> &blend_keys() const { return blend_keys_; }
 #endif
     void uniform(PictureUniform &out) const;
@@ -285,11 +294,22 @@ private:
     static constexpr uint32_t RESIDENT_CACHE_PAGE = 64;
     static constexpr uint32_t RESIDENT_CACHE_CORNERS =
         RESIDENT_CACHE_PAGES * RESIDENT_CACHE_PAGE;
+    struct CacheSpan {
+        uint16_t offset = 0;
+        uint16_t count = 0;
+        uint16_t material = 0;
+        uint8_t flags = 0; /* bit 0: env, bit 1: white */
+        uint8_t pad = 0;
+    };
     struct CacheItem {
         uint64_t serial = 0;
+        const sa_material *materials = nullptr;
         uint32_t seen = 0;
         uint16_t page = 0;
         uint16_t count = 0;
+        uint8_t has_blend = 0;
+        uint8_t pad[3] = {};
+        std::vector<CacheSpan> spans;
     };
     bool cache_acquire(CacheItem &item, uint32_t count);
     void cache_release(CacheItem &item);
@@ -360,16 +380,22 @@ private:
     std::vector<Vertex> vertices_;
     std::vector<Batch> batches_;
     std::vector<BlendTriangle> blend_list_;
+#ifdef SA_3DS
+    std::vector<State> blend_states_, last_blend_states_;
+    uint16_t add_blend_state(const State &s);
+#endif
     /* the blend list's order keys, one a triangle (blend_order_key):
      * finish sorts these as numbers, where a sort of the triangles
      * themselves moved some 130 bytes each, many times over, and took a 3DS
      * a third of its drawing */
     std::vector<uint64_t> blend_keys_;
     std::vector<uint64_t> blend_scratch_;
+    std::vector<uint64_t> screen_keys_;
     /* a draw's points as placed() places and lights them. these keep their
      * room from draw to draw */
     std::vector<float> world_;
     std::vector<float> point_z_;
+    std::vector<uint8_t> point_mask_;
     std::vector<uint32_t> base_;
     std::vector<uint32_t> offset_;
     std::vector<float> env_;

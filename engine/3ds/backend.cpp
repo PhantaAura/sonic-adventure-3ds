@@ -197,8 +197,20 @@ struct Corner {
 struct Texture {
     C3D_Tex tex;
     bool live = false;
+    uint32_t last_sample = UINT32_MAX;
     sa3ds_texture_commands commands;
 };
+
+inline bool same_state_words(const pc::State &a, const pc::State &b)
+{
+    static_assert(sizeof(pc::State) == 20, "state is five words");
+    uint32_t x[5], y[5];
+
+    memcpy(x, &a, sizeof x);
+    memcpy(y, &b, sizeof y);
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
+            (x[4] ^ y[4])) == 0;
+}
 
 struct Resource {
     pc::MeshView mesh;
@@ -1077,12 +1089,13 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     bool lit_bound = false; /* the lit shader's program and buffers are bound */
     int env_sent = -1; /* the sel last sent: 0 the mesh's uv, 1 the env map's */
     const uint32_t cmdbuf_limit = static_cast<uint32_t>(gpuCmdBufSize * CMDBUF_FULL);
+    constexpr uint32_t MAX_BURST_TAIL = 44;
     bool burst_prefix_ready = false;
-    uint32_t burst_tex_w1 = 0, burst_tex_w7 = 0;
-    uint32_t burst_tail[28]{};
+    uint32_t burst_tex_w1 = 0, burst_tex_w7 = 0, burst_tail_len = 0;
+    uint32_t burst_tail[MAX_BURST_TAIL]{};
     bool lit_burst_prefix_ready = false;
-    uint32_t lit_burst_tex_w1 = 0, lit_burst_tex_w7 = 0;
-    uint32_t lit_burst_tail[28]{};
+    uint32_t lit_burst_tex_w1 = 0, lit_burst_tex_w7 = 0, lit_burst_tail_len = 0;
+    uint32_t lit_burst_tail[MAX_BURST_TAIL]{};
     bool resident_env_ready = false;
 
     for (size_t idx = 0; idx < placed.size(); idx++) {
@@ -1151,15 +1164,21 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                         b.textures[s.texture - 1].live;
 
         if (textured && (s.texture != bound || s.sample != sampled)) {
-            C3D_Tex *tex = &b.textures[s.texture - 1].tex;
-            GPU_TEXTURE_FILTER_PARAM filter =
-                (s.sample & pc::SAMPLE_FILTER) == SA_FILTER_POINT ? GPU_NEAREST
-                                                                  : GPU_LINEAR;
+            Texture &trec = b.textures[s.texture - 1];
+            C3D_Tex *tex = &trec.tex;
 
-            C3D_TexSetFilter(tex, filter, filter);
-            C3D_TexSetWrap(tex,
-                           wrap(s.sample, pc::SAMPLE_CLAMP_U, pc::SAMPLE_FLIP_U),
-                           wrap(s.sample, pc::SAMPLE_CLAMP_V, pc::SAMPLE_FLIP_V));
+            if (s.sample != trec.last_sample) {
+                GPU_TEXTURE_FILTER_PARAM filter =
+                    (s.sample & pc::SAMPLE_FILTER) == SA_FILTER_POINT ? GPU_NEAREST
+                                                                      : GPU_LINEAR;
+
+                C3D_TexSetFilter(tex, filter, filter);
+                C3D_TexSetWrap(tex,
+                               wrap(s.sample, pc::SAMPLE_CLAMP_U, pc::SAMPLE_FLIP_U),
+                               wrap(s.sample, pc::SAMPLE_CLAMP_V, pc::SAMPLE_FLIP_V));
+                trec.commands.words[3] = tex->param;
+                trec.last_sample = s.sample;
+            }
             C3D_TexBind(0, tex);
             batch_counts[1]++;
             bound = s.texture;
@@ -1231,26 +1250,31 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         sa3ds_bound_texture_commands = nullptr;
         batch_counts[0]++;
         /* Burst consecutive world textured draws (both placed and same-world
-         * resident, each with its own validated 28-word tail so unit-1 palette
-         * binding stays intact for lit draws). */
+         * resident, each with its own self-calibrated command tail so citro3d's
+         * exact texture-status + unit-1 palette words are preserved). */
         if (!(s.flags & pc::BATCH_SCREEN) && textured && packet_ready &&
             p.count != 0 && p.count % 3 == 0) {
             bool &b_ready = lit ? lit_burst_prefix_ready : burst_prefix_ready;
             uint32_t &b_w1 = lit ? lit_burst_tex_w1 : burst_tex_w1;
             uint32_t &b_w7 = lit ? lit_burst_tex_w7 : burst_tex_w7;
+            uint32_t &b_tlen = lit ? lit_burst_tail_len : burst_tail_len;
             uint32_t *b_tail = lit ? lit_burst_tail : burst_tail;
 
-            if (!b_ready && gpuCmdBufOffset == before_draw + 36) {
+            if (!b_ready && gpuCmdBufOffset >= before_draw + 30 &&
+                gpuCmdBufOffset <= before_draw + 8 + MAX_BURST_TAIL) {
+                uint32_t total = gpuCmdBufOffset - before_draw;
+                uint32_t tlen = total - 8;
                 const uint32_t *prefix = gpuCmdBuf + before_draw;
                 const Texture &cur_tex = b.textures[s.texture - 1];
 
                 if (cur_tex.live && cur_tex.tex.data != nullptr &&
                     cur_tex.tex.data == cur_tex.commands.data &&
                     memcmp(prefix, cur_tex.commands.words, sizeof cur_tex.commands.words) == 0 &&
-                    memcmp(prefix + 14, packet, 22 * sizeof(uint32_t)) == 0) {
+                    memcmp(prefix + total - 22, packet, 22 * sizeof(uint32_t)) == 0) {
                     b_w1 = cur_tex.commands.words[1];
                     b_w7 = cur_tex.commands.words[7];
-                    memcpy(b_tail, prefix + 8, 28 * sizeof(uint32_t));
+                    b_tlen = tlen;
+                    memcpy(b_tail, prefix + 8, tlen * sizeof(uint32_t));
                     b_ready = true;
                 }
             }
@@ -1260,6 +1284,10 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                 constexpr uint32_t STATE_FLAGS_MASK =
                     pc::BATCH_RESIDENT | pc::BATCH_SCREEN | pc::BATCH_DECAL |
                     pc::BATCH_OPAQUE | pc::BATCH_ENV | pc::BATCH_WHITE;
+                const uint32_t burst_words = 8 + b_tlen;
+                const uint32_t draw_off = b_tlen - 22;
+                const uint32_t count_off = burst_words - 16;
+                const uint32_t first_off = burst_words - 14;
                 uint32_t last_first = p.first;
                 uint32_t last_count = p.count;
                 uint32_t burst_draws = 0;
@@ -1289,7 +1317,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                             break;
                         }
                         uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
-                        memcpy(dst, b_tail + 6, 22 * sizeof(uint32_t));
+                        memcpy(dst, b_tail + draw_off, 22 * sizeof(uint32_t));
                         dst[6] = np.count;
                         dst[8] = np.first;
                         gpuCmdBufOffset += 22;
@@ -1299,7 +1327,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                         idx++;
                         continue;
                     }
-                    if (gpuCmdBufOffset + 36 >= cmdbuf_limit) {
+                    if (gpuCmdBufOffset + burst_words >= cmdbuf_limit) {
                         break;
                     }
                     Texture &nt = b.textures[ns.texture - 1];
@@ -1312,20 +1340,23 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                         nt.commands.words[4] != nt.tex.lodParam) {
                         break;
                     }
-                    GPU_TEXTURE_FILTER_PARAM nfilter =
-                        (ns.sample & pc::SAMPLE_FILTER) == SA_FILTER_POINT ? GPU_NEAREST
-                                                                           : GPU_LINEAR;
-                    C3D_TexSetFilter(&nt.tex, nfilter, nfilter);
-                    C3D_TexSetWrap(&nt.tex,
-                                   wrap(ns.sample, pc::SAMPLE_CLAMP_U, pc::SAMPLE_FLIP_U),
-                                   wrap(ns.sample, pc::SAMPLE_CLAMP_V, pc::SAMPLE_FLIP_V));
-                    nt.commands.words[3] = nt.tex.param;
+                    if (ns.sample != nt.last_sample) {
+                        GPU_TEXTURE_FILTER_PARAM nfilter =
+                            (ns.sample & pc::SAMPLE_FILTER) == SA_FILTER_POINT ? GPU_NEAREST
+                                                                               : GPU_LINEAR;
+                        C3D_TexSetFilter(&nt.tex, nfilter, nfilter);
+                        C3D_TexSetWrap(&nt.tex,
+                                       wrap(ns.sample, pc::SAMPLE_CLAMP_U, pc::SAMPLE_FLIP_U),
+                                       wrap(ns.sample, pc::SAMPLE_CLAMP_V, pc::SAMPLE_FLIP_V));
+                        nt.commands.words[3] = nt.tex.param;
+                        nt.last_sample = ns.sample;
+                    }
                     uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
                     memcpy(dst, nt.commands.words, 8 * sizeof(uint32_t));
-                    memcpy(dst + 8, b_tail, 28 * sizeof(uint32_t));
-                    dst[20] = np.count;
-                    dst[22] = np.first;
-                    gpuCmdBufOffset += 36;
+                    memcpy(dst + 8, b_tail, b_tlen * sizeof(uint32_t));
+                    dst[count_off] = np.count;
+                    dst[first_off] = np.first;
+                    gpuCmdBufOffset += burst_words;
                     bound = ns.texture;
                     sampled = ns.sample;
                     last_first = np.first;
@@ -2218,19 +2249,22 @@ void render(Backend &b)
     };
 
     order.clear();
-    for (const pc::Batch &batch : batches) {
-        if (!sa3ds_batch_sort || !sortable(batch)) {
-            end_run();
+    if (sa3ds_batch_sort) {
+        for (const pc::Batch &batch : batches) {
+            if (!sortable(batch)) {
+                end_run();
+            }
+            order.push_back(&batch);
+            if (!sortable(batch)) {
+                run = order.size();
+            }
         }
-        order.push_back(&batch);
-        if (!sa3ds_batch_sort || !sortable(batch)) {
-            run = order.size();
-        }
+        end_run();
     }
-    end_run();
     b.geometry_dropped_batches = 0;
-    for (auto at = order.cbegin(); at != order.cend(); ++at) {
-        const pc::Batch &batch = **at;
+    const size_t batch_total = sa3ds_batch_sort ? order.size() : batches.size();
+    for (size_t bi = 0; bi < batch_total; bi++) {
+        const pc::Batch &batch = sa3ds_batch_sort ? *order[bi] : batches[bi];
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
         if (batch.state.flags & pc::BATCH_RESIDENT) {
@@ -2239,7 +2273,7 @@ void render(Backend &b)
         }
         if (sent + batch.count > most_corners) {
             /* The entire suffix is skipped, including any resident or HUD batches. */
-            b.geometry_dropped_batches = static_cast<uint32_t>(order.cend() - at);
+            b.geometry_dropped_batches = static_cast<uint32_t>(batch_total - bi);
             geometry_overflow_batches.fetch_add(b.geometry_dropped_batches, std::memory_order_relaxed);
             geometry_overflow_pictures.fetch_add(1, std::memory_order_relaxed);
             break;
@@ -2319,7 +2353,7 @@ void render(Backend &b)
             if (!top.empty() && top.back().first + top.back().count == sent &&
                 batch.count % 3 == 0 && !screen &&
                 !(top.back().batch->state.flags & (pc::BATCH_RESIDENT | pc::BATCH_SCREEN)) &&
-                memcmp(&top.back().batch->state, &batch.state, sizeof batch.state) == 0) {
+                same_state_words(top.back().batch->state, batch.state)) {
                 top.back().count += batch.count;
                 merged_batches++;
             } else {
@@ -2332,6 +2366,7 @@ void render(Backend &b)
      * straight into b.corners in one pass without intermediate vertices_ copy. */
     static std::vector<pc::Batch> blend_batches;
     const auto &blends = b.scene.blend_list();
+    const auto &bstates = b.scene.blend_states();
     const auto &bkeys = b.scene.blend_keys();
 
     blend_batches.clear();
@@ -2340,12 +2375,14 @@ void render(Backend &b)
         const float cx = b.camera[0], cy = b.camera[1], cz = b.camera[2];
         const float hud_scale = sa3ds_hud_scale / 100.0F;
         const pc::BlendTriangle *bl = blends.data();
+        const pc::State *bs = bstates.data();
         const uint64_t *bk = bkeys.data();
         const size_t bn = bkeys.size();
+        uint16_t top_bstate = UINT16_MAX, under_bstate = UINT16_MAX;
 
         for (size_t bi = 0; bi < bn; bi++) {
             const pc::BlendTriangle &t = bl[static_cast<uint32_t>(bk[bi]) & 0x7fffffffU];
-            const pc::State &st = t.state;
+            const pc::State &st = bs[t.state_idx];
             const bool screen = (st.flags & pc::BATCH_SCREEN) != 0;
 
             if (sent + 3 > most_corners) {
@@ -2409,11 +2446,13 @@ void render(Backend &b)
                 }
             }
             auto &list = to_under ? under : top;
+            uint16_t &last_idx = to_under ? under_bstate : top_bstate;
 
             if (!list.empty() && list.back().first + list.back().count == sent &&
                 !(list.back().batch->state.flags & pc::BATCH_RESIDENT) &&
-                memcmp(&list.back().batch->state, &st, sizeof st) == 0) {
+                (t.state_idx == last_idx || same_state_words(list.back().batch->state, st))) {
                 list.back().count += 3;
+                last_idx = t.state_idx;
             } else {
                 pc::Batch nb;
 
@@ -2422,6 +2461,7 @@ void render(Backend &b)
                 nb.count = 3;
                 blend_batches.push_back(nb);
                 list.push_back(Placed{&blend_batches.back(), sent, 3});
+                last_idx = t.state_idx;
             }
             sent += 3;
         }

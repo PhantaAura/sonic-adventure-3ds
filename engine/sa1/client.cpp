@@ -202,16 +202,14 @@ bool Client::mesh(uint32_t id, Mesh *&out)
         failures["a mesh whose record holds no model"]++;
         return false;
     }
-    Model model;
+    std::vector<uint8_t> bytes;
     std::string why;
-    m.ok = ninja_model(m.bytes, SA_CAP_INLINE_BASE, 0, model, why);
+
+    m.ok = ninja_to_mesh_bytes(m.bytes, SA_CAP_INLINE_BASE, 0, bytes, why);
     if (!m.ok) {
         failures[why]++;
         return false;
     }
-    std::vector<uint8_t> bytes;
-
-    mesh_bytes(model, bytes);
     m.handle = make(SA_KIND_MESH, SA_FORMAT_MESH, std::move(bytes));
     m.ok = m.handle != SA_NULL;
     if (m.ok) {
@@ -794,7 +792,9 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_REC_TASK_CREATE: {
         sa_task_create t;
         memcpy(&t, body, sizeof t);
+#ifndef SA_3DS
         alive.insert(t.task);
+#endif
         newest = std::max(newest, t.task);
         births++;
         break;
@@ -802,7 +802,9 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_REC_TASK_DESTROY: {
         sa_task_destroy t;
         memcpy(&t, body, sizeof t);
+#ifndef SA_3DS
         alive.erase(t.task);
+#endif
         deaths++;
         sa_present_ended(engine, t.task);
         break;
@@ -860,7 +862,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
             sa_present_palettes(engine, &names.palettes.record) != SA_OK) {
             failures["a picture whose palettes have no record"]++;
         }
+#ifdef SA_3DS
+        stale.clear();
+#else
         try_stale();
+#endif
         break;
     }
     case SA_CAP_SCENE: {
