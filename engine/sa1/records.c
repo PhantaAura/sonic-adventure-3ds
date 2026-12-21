@@ -315,6 +315,21 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
 
     /* 0 and GONE mark slots, so a key takes neither */
     key = key == 0 || key == TABLE_GONE ? 1 : key;
+    slot = table_home(key);
+    /* Fast path: existing handle still at its home slot (no probe loop). */
+    if (table->keys[slot] == key) {
+        table->named = key;
+        *id = table->ids[slot];
+#ifdef SA_3DS
+        if (table->used[slot] != picture_number) {
+            table->used[slot] = picture_number;
+            table->again[slot] = 1;
+        }
+#else
+        table->used[slot] = picture_number;
+#endif
+        return 0;
+    }
     slot = table_find(table, key);
     table->named = key;
 
@@ -590,7 +605,7 @@ static struct table shades = {.kind = SA_REC_SHADE};
 static uint32_t task_runs;
 static const struct task *scene_task; /* the land's task */
 
-#define MESH_MEMOS 512
+#define MESH_MEMOS 1024
 #ifdef SA_3DS
 #define MESH_TRUST 8
 #endif
@@ -643,7 +658,7 @@ void native_capture_own_mesh_snapshots(void)
 
 static uint32_t mesh_memo_slot(const NJS_MODEL *model)
 {
-    return ((uint32_t)((uintptr_t)model / 4) * 2654435761U) >> 23;
+    return ((uint32_t)((uintptr_t)model / 4) * 2654435761U) >> 22;
 }
 
 static int words_same(const void *a, const void *b, size_t words);
