@@ -69,13 +69,18 @@ void palette_triangle(Vertex *tri, const uint16_t *corners, const float *uv,
                       const float *world, const uint32_t *base,
                       const uint32_t *offset, uint32_t alpha = 0)
 {
+#ifdef SA_3DS
+    (void)offset;
+#endif
     for (int k = 0; k < 3; k++) {
         uint32_t i = corners[k];
         Vertex &out = tri[k];
 
         memcpy(out.at, world + i * 3, sizeof out.at);
         out.base = Blended ? alpha | (base[i] & 0xffffff) : base[i];
+#ifndef SA_3DS
         out.offset = offset[i];
+#endif
         out.uv[0] = uv != nullptr ? uv[k * 2] : 0.0F;
         out.uv[1] = uv != nullptr ? uv[k * 2 + 1] : 0.0F;
     }
@@ -696,12 +701,21 @@ void Scene::back_plane(const uint32_t back[3])
     const float height = static_cast<float>(HEIGHT);
     /* Ninja's plane lies at 1/z of 0.00001 */
     const float z = 100000.0F;
+#ifdef SA_3DS
+    Vertex quad[6] = {{{0.0F, 0.0F, z}, {0.0F, 0.0F}, rgba(back[0])},
+                      {{width, 0.0F, z}, {0.0F, 0.0F}, rgba(back[1])},
+                      {{0.0F, height, z}, {0.0F, 0.0F}, rgba(back[2])},
+                      {{width, 0.0F, z}, {0.0F, 0.0F}, rgba(back[1])},
+                      {{0.0F, height, z}, {0.0F, 0.0F}, rgba(back[2])},
+                      {{width, height, z}, {0.0F, 0.0F}, rgba(corner)}};
+#else
     Vertex quad[6] = {{{0.0F, 0.0F, z}, {0.0F, 0.0F}, rgba(back[0]), 0},
                       {{width, 0.0F, z}, {0.0F, 0.0F}, rgba(back[1]), 0},
                       {{0.0F, height, z}, {0.0F, 0.0F}, rgba(back[2]), 0},
                       {{width, 0.0F, z}, {0.0F, 0.0F}, rgba(back[1]), 0},
                       {{0.0F, height, z}, {0.0F, 0.0F}, rgba(back[2]), 0},
                       {{width, height, z}, {0.0F, 0.0F}, rgba(corner), 0}};
+#endif
 
     state.flags = BATCH_SCREEN | BATCH_OPAQUE |
                   static_cast<uint32_t>(SA_FOG_NONE) << BATCH_FOG_SHIFT;
@@ -909,7 +923,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
 {
     if (resident_ring_size_ == resident_host_->size || mesh.serial == 0 ||
         mesh.normals == nullptr || mesh.meshsets == 0 ||
-        mesh.meshsets > 64 || shade.mode != SA_SHADE_PALETTE ||
+        mesh.meshsets > 128 || shade.mode != SA_SHADE_PALETTE ||
         resident_worlds_.size() >= UINT16_MAX) {
         return false;
     }
@@ -937,7 +951,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
         }
         uint32_t flags = materials[head.material].flags;
 
-        if (flags & (SA_MAT_ENV | SA_MAT_CONSTANT | SA_MAT_WHITE)) {
+        if (flags & SA_MAT_CONSTANT) {
             return false;
         }
         if (flags & SA_MAT_BLEND) {
@@ -989,9 +1003,11 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                     : nullptr;
 
             at += meshset_bytes(head);
-            if ((materials[head.material].flags & SA_MAT_BLEND) != 0) {
+            const uint32_t mflags = materials[head.material].flags;
+            if ((mflags & SA_MAT_BLEND) != 0) {
                 continue;
             }
+            const bool is_env = (mflags & SA_MAT_ENV) != 0;
             for (uint32_t i = 0; i < head.corners; i++) {
                 uint32_t p = corners[i];
 
@@ -1004,7 +1020,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                 const float *n = &mesh.normals[p * 3];
 
                 memcpy(out.at, pos, sizeof out.at);
-                if (uv != nullptr) {
+                if (!is_env && uv != nullptr) {
                     out.uv[0] = uv[i * 2];
                     out.uv[1] = uv[i * 2 + 1];
                 } else {
@@ -1049,6 +1065,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
         bounded_world = fabsf(d.object_to_world[i]) <= (i % 4 == 3 ? 0x1p22F : 0x1p4F);
     }
     const uint8_t *at = mesh.sets;
+    bool white = false;
 
     for (uint32_t set = 0; set < mesh.meshsets; set++) {
         sa_meshset head;
@@ -1057,12 +1074,14 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
         at += meshset_bytes(head);
         const sa_material &mat = materials[head.material];
 
+        white = white || (mat.flags & SA_MAT_WHITE) != 0;
         if ((mat.flags & SA_MAT_BLEND) != 0) {
             continue;
         }
         uint32_t first = cursor;
 
         cursor += head.corners;
+        bool env = (mat.flags & SA_MAT_ENV) != 0;
         uint32_t tex = (mat.flags & SA_MAT_TEXTURE) != 0 ? textures[head.material] : 0;
         Batch out;
 
@@ -1071,7 +1090,9 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                           (tex != 0 ? BATCH_TEXTURE : 0) |
                           (mat.flags & SA_MAT_DECAL ? BATCH_DECAL : 0) |
                           (mat.flags & SA_MAT_OFFSET ? BATCH_OFFSET : 0) |
-                          (mesh.bounded_uv ? BATCH_BOUNDED_UV : 0) | fog_bits;
+                          (mesh.bounded_uv && !env ? BATCH_BOUNDED_UV : 0) |
+                          (env ? BATCH_ENV : 0) |
+                          (white ? BATCH_WHITE : 0) | fog_bits;
         out.state.texture = tex;
         out.state.sample = sample_of(mat.filter, mat.mip_bias) |
                            (mat.flags & SA_MAT_CLAMP_U ? SAMPLE_CLAMP_U : 0) |
@@ -1540,6 +1561,8 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         at += meshset_bytes(head);
         const sa_material &mat = materials[head.material];
         bool blended = (mat.flags & SA_MAT_BLEND) != 0;
+
+        white = white || (mat.flags & SA_MAT_WHITE) != 0;
 #ifdef SA_3DS
         if (skip_opaque_ && !blended) {
             continue;
@@ -1548,7 +1571,6 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         State state;
         uint32_t tex = 0;
 
-        white = white || (mat.flags & SA_MAT_WHITE) != 0;
         if (mat.flags & SA_MAT_TEXTURE) {
             tex = textures[head.material];
         }
@@ -1708,12 +1730,17 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                     case CORNER_PLAIN:
                         break;
                     }
+#ifndef SA_3DS
                     if (texel_offset) {
                         uint32_t word = SA_PALETTES * SA_PALETTE_ENTRIES * 2 + i;
                         o = word < WORDS ? rgba(words[word]) : 0;
                     }
-                    out.base = want_palette ? b : rgba(b);
                     out.offset = want_palette ? o : rgba(o);
+#else
+                    (void)texel_offset;
+                    (void)o;
+#endif
+                    out.base = want_palette ? b : rgba(b);
                     if (env) {
                         out.uv[0] = env_[i * 2];
                         out.uv[1] = env_[i * 2 + 1];
@@ -1895,7 +1922,9 @@ void Scene::placed(const sa_sprite &s, uint32_t texture)
         out.uv[0] = u[k >> 1];
         out.uv[1] = t[k & 1];
         out.base = rgba(s.flags & SA_SPRITE_COLOR ? s.color : 0xffffffff);
+#ifndef SA_3DS
         out.offset = 0;
+#endif
     }
     Vertex tris[6] = {quad[0], quad[1], quad[2], quad[2], quad[1], quad[3]};
     if (blended) {
@@ -1963,7 +1992,9 @@ void Scene::placed(const sa_triangles &t, const sa_point *points,
             out.uv[0] = p.uv[0];
             out.uv[1] = p.uv[1];
             out.base = rgba(p.color);
+#ifndef SA_3DS
             out.offset = 0;
+#endif
         }
         if (blended) {
             float z = screen
@@ -2051,7 +2082,9 @@ void Scene::lines(const sa_triangles &t, const sa_point *points,
             out.uv[0] = uv[k][0];
             out.uv[1] = uv[k][1];
             out.base = rgba(color[k]);
+#ifndef SA_3DS
             out.offset = 0;
+#endif
         }
         State screen = state;
         screen.flags |= BATCH_SCREEN;

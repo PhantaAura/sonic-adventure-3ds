@@ -205,6 +205,9 @@ struct Resource {
     const sa_material *materials = nullptr;
     uint32_t material_count = 0;
     uint32_t texture = 0; /* its index in textures, from 1 */
+    uint32_t resolved_gen = 0;
+    bool resolved_ok = false;
+    std::vector<uint32_t> resolved_textures;
 };
 
 struct Backend {
@@ -257,6 +260,9 @@ struct Backend {
     sa::Arena *picture = nullptr;
     sa_shade shades[256];
     uint32_t shade_count = 0;
+    uint32_t last_shade_id = UINT32_MAX;
+    const sa_shade *last_shade = nullptr;
+    uint32_t texture_gen = 1;
     const sa_lights *lights[64];
     uint32_t light_count = 0;
     uint32_t views[SA_VIEWS + 1];
@@ -323,11 +329,16 @@ bool texture_of(sa_engine &engine, sa_handle handle, uint32_t &texture)
     return true;
 }
 
-const sa_shade *shade_of(const Backend &b, uint32_t id)
+const sa_shade *shade_of(Backend &b, uint32_t id)
 {
+    if (b.last_shade != nullptr && b.last_shade_id == id) {
+        return b.last_shade;
+    }
     for (uint32_t i = b.shade_count; i > 0; i--) {
         if (b.shades[i - 1].shade == id) {
-            return &b.shades[i - 1];
+            b.last_shade_id = id;
+            b.last_shade = &b.shades[i - 1];
+            return b.last_shade;
         }
     }
     return nullptr;
@@ -477,8 +488,10 @@ GPU_TEXTURE_WRAP_PARAM wrap(uint32_t sample, uint32_t clamp, uint32_t flip)
 void combine(uint32_t flags, bool textured, bool lit = false)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
-    /* a lit draw's point color is its palette's, the second texture's */
-    const GPU_TEVSRC color = lit ? GPU_TEXTURE1 : GPU_PRIMARY_COLOR;
+    /* a lit draw's point color is its palette's, the second texture's, except
+     * under BATCH_WHITE where lit.v.pica's primary color is already white */
+    const GPU_TEVSRC color =
+        (lit && !(flags & pc::BATCH_WHITE)) ? GPU_TEXTURE1 : GPU_PRIMARY_COLOR;
 
     C3D_TexEnvInit(env);
     if (!textured) {
@@ -646,60 +659,59 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
  * the light (4) and the env map's rows (8). false where one isn't sendable's,
  * finite and short of 2^24: the shader multiplies a corner by the rows, as it
  * does a world corner by world_place's, which hold to the same bound */
-bool resident_rows(const Backend &b, const float *w, const float *l, float *out)
+bool resident_rows(const Backend &b, const float *w, const float *l, float *out, bool need_env)
 {
     /* in floats: the PICA200 takes the rows in 24 bits, and the draw's point
      * goes less the camera's before any product, so a far point keeps its
      * place. the VFP's doubles took 1% of an Old 3DS frame here */
-    const float t[3] = {w[3] - b.camera[0], w[7] - b.camera[1], w[11] - b.camera[2]};
+    const float t0 = w[3] - b.camera[0];
+    const float t1 = w[7] - b.camera[1];
+    const float t2 = w[11] - b.camera[2];
+    const float inv_scale = 1.0F / pc::LIT_NORMAL_SCALE;
 
     for (int i = 0; i < 4; i++) {
         const float *p = &b.world_place[i * 4];
+        const float p0 = p[0], p1 = p[1], p2 = p[2];
 
-        out[i * 4] = p[0] * w[0] + p[1] * w[4] + p[2] * w[8];
-        out[i * 4 + 1] = p[0] * w[1] + p[1] * w[5] + p[2] * w[9];
-        out[i * 4 + 2] = p[0] * w[2] + p[1] * w[6] + p[2] * w[10];
-        out[i * 4 + 3] = p[0] * t[0] + p[1] * t[1] + p[2] * t[2] + p[3];
+        out[i * 4] = p0 * w[0] + p1 * w[4] + p2 * w[8];
+        out[i * 4 + 1] = p0 * w[1] + p1 * w[5] + p2 * w[9];
+        out[i * 4 + 2] = p0 * w[2] + p1 * w[6] + p2 * w[10];
+        out[i * 4 + 3] = p0 * t0 + p1 * t1 + p2 * t2 + p[3];
     }
-    /* the normals come times LIT_NORMAL_SCALE, so the light goes divided by
-     * it. the palette's row's middle, of the texture's 8. the PICA200's t
-     * runs up from the texture's last row in memory, where palette_texture
-     * writes palette 7 */
-    out[16] = l[0] / pc::LIT_NORMAL_SCALE;
-    out[17] = l[1] / pc::LIT_NORMAL_SCALE;
-    out[18] = l[2] / pc::LIT_NORMAL_SCALE;
+    /* the normals come times LIT_NORMAL_SCALE, so the light goes multiplied
+     * by 1/LIT_NORMAL_SCALE. the palette's row's middle, of the texture's 8 */
+    out[16] = l[0] * inv_scale;
+    out[17] = l[1] * inv_scale;
+    out[18] = l[2] * inv_scale;
     out[19] = (7.5F - l[3]) * 0.125F;
-    /* the env map's rows: the view's first two rows times the draw's turn,
-     * which Scene::placed applies to a normal in two steps */
+    for (int i = 0; i < 20; i += 4) {
+        if (!sendable(out[i], out[i + 1], out[i + 2]) || !sendable(out[i + 3], 0.0F, 0.0F)) {
+            return false;
+        }
+    }
+    if (!need_env) {
+        return true;
+    }
+    /* the env map's rows: the view's first two rows times the draw's turn */
     const float *v = b.scene.world_to_view();
 
     for (int r = 0; r < 2; r++) {
+        const float vr0 = v[r * 4] * inv_scale;
+        const float vr1 = v[r * 4 + 1] * inv_scale;
+        const float vr2 = v[r * 4 + 2] * inv_scale;
+
         for (int k = 0; k < 3; k++) {
-            out[20 + r * 4 + k] =
-                (v[r * 4] * w[k] + v[r * 4 + 1] * w[4 + k] + v[r * 4 + 2] * w[8 + k]) /
-                pc::LIT_NORMAL_SCALE;
+            out[20 + r * 4 + k] = vr0 * w[k] + vr1 * w[4 + k] + vr2 * w[8 + k];
         }
         out[20 + r * 4 + 3] = 0.0F;
-    }
-    for (int i = 0; i < 28; i += 4) {
-        if (!sendable(out[i], out[i + 1], out[i + 2]) || !sendable(out[i + 3], 0.0F, 0.0F)) {
+        if (!sendable(out[20 + r * 4], out[20 + r * 4 + 1], out[20 + r * 4 + 2])) {
             return false;
         }
     }
     return true;
 }
 
-/* place's rows for a resident draw, as resident_rows made them: the
- * picture's world rows times its own matrix, its point less the camera's in
- * the CPU's full floats, as place subtracts it from a world corner. then its
- * light, l in the draw's own space and the palette's row. they go straight
- * into the command buffer, the four rows and the light in one write where the
- * shader keeps them together, as citro3d's C3D_UpdateUniforms writes a run of
- * dirty uniforms. citro3d's own copy takes the same values, left clean: a
- * later upload sends what the GPU holds, and no draw of a resident run scans
- * the uniforms for dirty ones
- * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
-void send_resident_uniforms(const Backend &b, const float *made)
+void send_resident_uniforms(const Backend &b, const float *made, bool send_env)
 {
     C3D_FVec *rows = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_place];
     C3D_FVec *light = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_light];
@@ -715,20 +727,29 @@ void send_resident_uniforms(const Backend &b, const float *made)
     light->y = made[17];
     light->z = made[18];
     light->w = made[19];
-    for (int r = 0; r < 2; r++) {
-        env[r].x = made[20 + r * 4];
-        env[r].y = made[21 + r * 4];
-        env[r].z = made[22 + r * 4];
-        env[r].w = made[23 + r * 4];
+    if (send_env) {
+        for (int r = 0; r < 2; r++) {
+            env[r].x = made[20 + r * 4];
+            env[r].y = made[21 + r * 4];
+            env[r].z = made[22 + r * 4];
+            env[r].w = made[23 + r * 4];
+        }
+        if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
+            GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
+            GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
+            return;
+        }
     }
-    if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
+    if (b.lit_light == b.lit_place + 4) {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
-        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 20);
     } else {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 16);
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_light);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(light), 4);
+    }
+    if (send_env) {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_env);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(env), 8);
     }
@@ -1059,6 +1080,10 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     bool burst_prefix_ready = false;
     uint32_t burst_tex_w1 = 0, burst_tex_w7 = 0;
     uint32_t burst_tail[28]{};
+    bool lit_burst_prefix_ready = false;
+    uint32_t lit_burst_tex_w1 = 0, lit_burst_tex_w7 = 0;
+    uint32_t lit_burst_tail[28]{};
+    bool resident_env_ready = false;
 
     for (size_t idx = 0; idx < placed.size(); idx++) {
         const Placed &p = placed[idx];
@@ -1078,6 +1103,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             lit_bound = lit;
             env_sent = -1;
             placed_world = -1;
+            resident_env_ready = false;
             shown = NAN;
             combined = UINT32_MAX;
             packet_ready = false;
@@ -1091,15 +1117,18 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
 
         bool uniforms_changed = false;
         bool resident_due = false;
+        bool need_env = (s.flags & pc::BATCH_ENV) != 0;
         if (s.flags & pc::BATCH_RESIDENT) {
             /* each resident draw's own rows; the next batch sets its own. a
              * draw whose rows the GPU can't take goes undrawn, as guard
              * collapses a placed triangle it can't take */
-            if (placed_world != 2 + (int)s.reserved) {
+            if (placed_world != 2 + (int)s.reserved || (need_env && !resident_env_ready)) {
                 resident_due = true;
                 placed_world = 2 + (int)s.reserved;
+                resident_env_ready = need_env;
                 resident_bad = !resident_rows(b, b.scene.resident_world(s.reserved),
-                                              b.scene.resident_light(s.reserved), resident_made);
+                                              b.scene.resident_light(s.reserved), resident_made,
+                                              need_env);
                 if (resident_bad) {
                     unsent_triangles += p.count / 3;
                 }
@@ -1136,7 +1165,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             bound = s.texture;
             sampled = s.sample;
         }
-        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE)) |
+        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE | pc::BATCH_WHITE)) |
                                (textured ? 1U << 31 : 0) | (lit ? 1U << 30 : 0);
 
         if (combine_key != combined) {
@@ -1175,7 +1204,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             C3D_CullFace(cull ? GPU_CULL_BACK_CCW : GPU_CULL_NONE);
             culled = cull;
         }
-        if (C3D_GetCmdBufUsage() >= CMDBUF_FULL) {
+        if (gpuCmdBufOffset >= cmdbuf_limit) {
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
             return;
         }
@@ -1189,12 +1218,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             sa3ds_bound_texture_commands = &texture.commands;
         }
         if (resident_due) {
-            send_resident_uniforms(b, resident_made);
+            send_resident_uniforms(b, resident_made, resident_env_ready);
             resident_due = false;
         }
-        if (lit && env_sent != ((s.flags & pc::BATCH_ENV) != 0)) {
-            env_sent = (s.flags & pc::BATCH_ENV) != 0;
-            send_resident_sel(b, env_sent != 0);
+        if (lit && env_sent != (need_env ? 1 : 0)) {
+            env_sent = need_env ? 1 : 0;
+            send_resident_sel(b, need_env);
         }
         uint32_t before_draw = gpuCmdBufOffset;
         draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
@@ -1202,12 +1231,16 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         sa3ds_bound_texture_commands = nullptr;
         batch_counts[0]++;
         /* Burst consecutive world textured draws (both placed and same-world
-         * resident) that share all non-texture state, copying the validated
-         * 36-word bind+draw run (or 22-word same-texture draw) directly into
-         * gpuCmdBuf and folding contiguous same-texture spans. */
-        if (!lit && !(s.flags & pc::BATCH_SCREEN) && textured && packet_ready &&
+         * resident, each with its own validated 28-word tail so unit-1 palette
+         * binding stays intact for lit draws). */
+        if (!(s.flags & pc::BATCH_SCREEN) && textured && packet_ready &&
             p.count != 0 && p.count % 3 == 0) {
-            if (!lit && !burst_prefix_ready && gpuCmdBufOffset == before_draw + 36) {
+            bool &b_ready = lit ? lit_burst_prefix_ready : burst_prefix_ready;
+            uint32_t &b_w1 = lit ? lit_burst_tex_w1 : burst_tex_w1;
+            uint32_t &b_w7 = lit ? lit_burst_tex_w7 : burst_tex_w7;
+            uint32_t *b_tail = lit ? lit_burst_tail : burst_tail;
+
+            if (!b_ready && gpuCmdBufOffset == before_draw + 36) {
                 const uint32_t *prefix = gpuCmdBuf + before_draw;
                 const Texture &cur_tex = b.textures[s.texture - 1];
 
@@ -1215,18 +1248,18 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                     cur_tex.tex.data == cur_tex.commands.data &&
                     memcmp(prefix, cur_tex.commands.words, sizeof cur_tex.commands.words) == 0 &&
                     memcmp(prefix + 14, packet, 22 * sizeof(uint32_t)) == 0) {
-                    burst_tex_w1 = cur_tex.commands.words[1];
-                    burst_tex_w7 = cur_tex.commands.words[7];
-                    memcpy(burst_tail, prefix + 8, 28 * sizeof(uint32_t));
-                    burst_prefix_ready = true;
+                    b_w1 = cur_tex.commands.words[1];
+                    b_w7 = cur_tex.commands.words[7];
+                    memcpy(b_tail, prefix + 8, 28 * sizeof(uint32_t));
+                    b_ready = true;
                 }
             }
-            if (burst_prefix_ready && idx + 1 < placed.size() &&
+            if (b_ready && idx + 1 < placed.size() &&
                 gpuCmdBufOffset >= 22 &&
                 memcmp(gpuCmdBuf + gpuCmdBufOffset - 22, packet, 22 * sizeof(uint32_t)) == 0) {
                 constexpr uint32_t STATE_FLAGS_MASK =
                     pc::BATCH_RESIDENT | pc::BATCH_SCREEN | pc::BATCH_DECAL |
-                    pc::BATCH_OPAQUE | pc::BATCH_ENV;
+                    pc::BATCH_OPAQUE | pc::BATCH_ENV | pc::BATCH_WHITE;
                 uint32_t last_first = p.first;
                 uint32_t last_count = p.count;
                 uint32_t burst_draws = 0;
@@ -1256,7 +1289,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                             break;
                         }
                         uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
-                        memcpy(dst, burst_tail + 6, 22 * sizeof(uint32_t));
+                        memcpy(dst, b_tail + 6, 22 * sizeof(uint32_t));
                         dst[6] = np.count;
                         dst[8] = np.first;
                         gpuCmdBufOffset += 22;
@@ -1272,8 +1305,8 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                     Texture &nt = b.textures[ns.texture - 1];
 
                     if (!nt.live || nt.tex.data == nullptr || nt.tex.data != nt.commands.data ||
-                        nt.commands.words[1] != burst_tex_w1 ||
-                        nt.commands.words[7] != burst_tex_w7 ||
+                        nt.commands.words[1] != b_w1 ||
+                        nt.commands.words[7] != b_w7 ||
                         nt.commands.words[0] != nt.tex.border ||
                         nt.commands.words[2] != nt.tex.dim ||
                         nt.commands.words[4] != nt.tex.lodParam) {
@@ -1289,7 +1322,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                     nt.commands.words[3] = nt.tex.param;
                     uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
                     memcpy(dst, nt.commands.words, 8 * sizeof(uint32_t));
-                    memcpy(dst + 8, burst_tail, 28 * sizeof(uint32_t));
+                    memcpy(dst + 8, b_tail, 28 * sizeof(uint32_t));
                     dst[20] = np.count;
                     dst[22] = np.first;
                     gpuCmdBufOffset += 36;
@@ -3396,17 +3429,19 @@ sa_result sa_resource_create(sa_engine *engine, const sa_resource_desc *desc,
     if (gpu != nullptr) {
         memcpy(&head, gpu, sizeof head);
     }
-    if (desc->kind == SA_KIND_TEXTURE &&
-        !(gpu != nullptr ? copy_texture(b, head, gpu + sizeof head, made.texture)
-                         : make_texture(b, image, made.texture))) {
-        fprintf(stderr, "engine: no room for a %lux%lu texture\n",
-                (unsigned long)(gpu ? head.width : image.width),
-                (unsigned long)(gpu ? head.height : image.height));
-        engine->resources.give(handle);
-        engine->event_reserved--;
-        return SA_ERR_FULL;
+    if (desc->kind == SA_KIND_TEXTURE) {
+        if (!(gpu != nullptr ? copy_texture(b, head, gpu + sizeof head, made.texture)
+                             : make_texture(b, image, made.texture))) {
+            fprintf(stderr, "engine: no room for a %lux%lu texture\n",
+                    (unsigned long)(gpu ? head.width : image.width),
+                    (unsigned long)(gpu ? head.height : image.height));
+            engine->resources.give(handle);
+            engine->event_reserved--;
+            return SA_ERR_FULL;
+        }
+        b.texture_gen++;
     }
-    b.resources[engine->resources.find(handle)] = made;
+    b.resources[engine->resources.find(handle)] = std::move(made);
     *resource = handle;
     return SA_OK;
 }
@@ -3429,6 +3464,7 @@ sa_result sa_resource_release(sa_engine *engine, sa_handle resource)
     }
     if (b.resources[slot].texture != 0) {
         b.dying_textures.push_back(b.resources[slot].texture);
+        b.texture_gen++;
     }
     b.resources[slot] = Resource{};
     engine->resources.give(resource);
@@ -3458,6 +3494,8 @@ sa_result sa_present_begin(sa_engine *engine, const sa_picture *picture)
     }
     arena.reset();
     b.shade_count = 0;
+    b.last_shade = nullptr;
+    b.last_shade_id = UINT32_MAX;
     b.light_count = 0;
     b.picture = &arena;
     b.views[0] = 0;
@@ -3548,6 +3586,8 @@ sa_result sa_present_shade(sa_engine *engine, const sa_shade *shade)
         b.shade_count--;
     }
     b.shades[b.shade_count++] = *shade;
+    b.last_shade_id = shade->shade;
+    b.last_shade = &b.shades[b.shade_count - 1];
     return SA_OK;
 }
 
@@ -3637,10 +3677,22 @@ sa_result sa_present_draw(sa_engine *engine, const sa_draw *draws, uint32_t coun
             b.refused++;
             continue;
         }
+        const uint32_t *tex_ptr = textures;
         bool ok = true;
 
-        for (uint32_t k = 0; k < m->material_count && k < MOST_MATERIALS; k++) {
-            ok = ok && texture_of(*engine, m->materials[k].texture, textures[k]);
+        if (m->resolved_gen == b.texture_gen) {
+            ok = m->resolved_ok;
+            tex_ptr = m->resolved_textures.data();
+        } else {
+            uint32_t n = std::min(m->material_count, MOST_MATERIALS);
+
+            m->resolved_textures.resize(n);
+            for (uint32_t k = 0; k < n; k++) {
+                ok = ok && texture_of(*engine, m->materials[k].texture, m->resolved_textures[k]);
+            }
+            m->resolved_ok = ok;
+            m->resolved_gen = b.texture_gen;
+            tex_ptr = m->resolved_textures.data();
         }
         if (!ok || !b.scene.room(mesh.triangles)) {
             b.refused++;
@@ -3650,7 +3702,7 @@ sa_result sa_present_draw(sa_engine *engine, const sa_draw *draws, uint32_t coun
 
         uint64_t drawn = sa3ds_profile_tick();
 
-        b.scene.draw(d, mesh, m->materials, textures, *shade, lights, view);
+        b.scene.draw(d, mesh, m->materials, tex_ptr, *shade, lights, view);
         sa3ds_ticks_meshes += sa3ds_profile_tick() - drawn;
     }
     return SA_OK;
