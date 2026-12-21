@@ -1905,15 +1905,36 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         const bool pool_persistent = (key != 0);
         const uint32_t tri_n = corner_count / 3;
         constexpr uint32_t COMPACT_MAX_TRIS = 64;
+        constexpr uint32_t RUN_MAX_TRIS = 32;
         const bool try_compact = blended && tri_n >= 2 && tri_n <= COMPACT_MAX_TRIS;
+        const bool try_runs = blended && tri_n > COMPACT_MAX_TRIS;
         float tri_z_buf[COMPACT_MAX_TRIS];
         float z_min = INFINITY, z_max = -INFINITY, z_sum = 0.0F;
         float cx_sum = 0.0F, cy_sum = 0.0F, cz_sum = 0.0F;
+        uint32_t run_start = 0, run_count = 0;
+        float run_z_min = 0.0F, run_z_max = 0.0F, run_z_sum = 0.0F;
+        float run_cx = 0.0F, run_cy = 0.0F, run_cz = 0.0F;
+        auto flush_blend_run = [&]() {
+            if (run_count == 0) {
+                return;
+            }
+            const float inv_r = 1.0F / static_cast<float>(run_count);
+
+            if (pool_persistent && run_count > 1) {
+                blend_pool_centers_[pool_first + run_start] =
+                    BlendCenter{run_cx * inv_r, run_cy * inv_r, run_cz * inv_r};
+            }
+            blend_list_.push_back(BlendTriangle{
+                pool_persistent ? (pool_first + run_start)
+                                : ((pool_first + run_start) | BLEND_POOL_FRAME_BIT),
+                run_z_sum * inv_r, blend_state_idx, static_cast<uint16_t>(run_count)});
+            run_count = 0;
+        };
 #endif
 
         if (blended) {
 #ifdef SA_3DS
-            if (!try_compact) {
+            if (!try_compact && !try_runs) {
                 blend_list_.resize(blend_list_.size() + tri_n);
             }
             if (pool_persistent) {
@@ -2054,13 +2075,15 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                          (1.0F / 3.0F);
                 }
 #ifdef SA_3DS
+                float tx = 0.0F, ty = 0.0F, tzc = 0.0F;
+
                 if (pool_persistent) {
                     const uint32_t pidx = pool_first + ti;
                     const float third = 1.0F / 3.0F;
-                    float tx = (tri[0].at[0] + tri[1].at[0] + tri[2].at[0]) * third;
-                    float ty = (tri[0].at[1] + tri[1].at[1] + tri[2].at[1]) * third;
-                    float tzc = (tri[0].at[2] + tri[1].at[2] + tri[2].at[2]) * third;
 
+                    tx = (tri[0].at[0] + tri[1].at[0] + tri[2].at[0]) * third;
+                    ty = (tri[0].at[1] + tri[1].at[1] + tri[2].at[1]) * third;
+                    tzc = (tri[0].at[2] + tri[1].at[2] + tri[2].at[2]) * third;
                     blend_pool_centers_[pidx] = BlendCenter{tx, ty, tzc};
                     if (try_compact) {
                         cx_sum += tx;
@@ -2077,6 +2100,41 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                         z_max = tz;
                     }
                     z_sum += tz;
+                } else if (try_runs) {
+                    if (run_count == 0) {
+                        run_start = ti;
+                        run_count = 1;
+                        run_z_min = run_z_max = run_z_sum = tz;
+                        run_cx = tx;
+                        run_cy = ty;
+                        run_cz = tzc;
+                    } else {
+                        const float nz_min = tz < run_z_min ? tz : run_z_min;
+                        const float nz_max = tz > run_z_max ? tz : run_z_max;
+                        const float nz_sum = run_z_sum + tz;
+                        const float nz_span = nz_max - nz_min;
+                        const float nz_avg = nz_sum / static_cast<float>(run_count + 1);
+
+                        if (run_count < RUN_MAX_TRIS &&
+                            (nz_span <= 2.5F ||
+                             (fabsf(nz_avg) > 40.0F && nz_span <= 0.06F * fabsf(nz_avg)))) {
+                            run_count++;
+                            run_z_min = nz_min;
+                            run_z_max = nz_max;
+                            run_z_sum = nz_sum;
+                            run_cx += tx;
+                            run_cy += ty;
+                            run_cz += tzc;
+                        } else {
+                            flush_blend_run();
+                            run_start = ti;
+                            run_count = 1;
+                            run_z_min = run_z_max = run_z_sum = tz;
+                            run_cx = tx;
+                            run_cy = ty;
+                            run_cz = tzc;
+                        }
+                    }
                 } else {
                     BlendTriangle &t = blend_list_[blend_first + ti];
 
@@ -2099,7 +2157,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
             triangle_count_++;
         }
 #ifdef SA_3DS
-        if (try_compact) {
+        if (try_runs) {
+            flush_blend_run();
+        } else if (try_compact) {
             const float inv_n = 1.0F / static_cast<float>(tri_n);
             const float z_avg = z_sum * inv_n;
             const float z_span = z_max - z_min;
@@ -2115,19 +2175,55 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                     pool_persistent ? pool_first : (pool_first | BLEND_POOL_FRAME_BIT),
                     z_avg, blend_state_idx, static_cast<uint16_t>(tri_n)});
             } else {
-                /* Large depth-spanning meshset (ocean, ice walls, glass
-                 * tunnels): keep exact per-triangle Z sorting. */
-                blend_list_.resize(blend_first + tri_n);
+                /* Depth-spanning meshset: coalesce consecutive co-depth strip
+                 * triangles into tight local runs while preserving front-to-back
+                 * sorting across depth jumps. */
                 for (uint32_t ti = 0; ti < tri_n; ti++) {
-                    BlendTriangle &t = blend_list_[blend_first + ti];
+                    const float tz = tri_z_buf[ti];
+                    float tx = 0.0F, ty = 0.0F, tzc = 0.0F;
 
-                    t.pool_idx = pool_persistent
-                                     ? (pool_first + ti)
-                                     : ((pool_first + ti) | BLEND_POOL_FRAME_BIT);
-                    t.own_z = tri_z_buf[ti];
-                    t.state_idx = blend_state_idx;
-                    t.count = 1;
+                    if (pool_persistent) {
+                        const BlendCenter &c0 = blend_pool_centers_[pool_first + ti];
+                        tx = c0.x;
+                        ty = c0.y;
+                        tzc = c0.z;
+                    }
+                    if (run_count == 0) {
+                        run_start = ti;
+                        run_count = 1;
+                        run_z_min = run_z_max = run_z_sum = tz;
+                        run_cx = tx;
+                        run_cy = ty;
+                        run_cz = tzc;
+                    } else {
+                        const float nz_min = tz < run_z_min ? tz : run_z_min;
+                        const float nz_max = tz > run_z_max ? tz : run_z_max;
+                        const float nz_sum = run_z_sum + tz;
+                        const float nz_span = nz_max - nz_min;
+                        const float nz_avg = nz_sum / static_cast<float>(run_count + 1);
+
+                        if (run_count < RUN_MAX_TRIS &&
+                            (nz_span <= 2.5F ||
+                             (fabsf(nz_avg) > 40.0F && nz_span <= 0.06F * fabsf(nz_avg)))) {
+                            run_count++;
+                            run_z_min = nz_min;
+                            run_z_max = nz_max;
+                            run_z_sum = nz_sum;
+                            run_cx += tx;
+                            run_cy += ty;
+                            run_cz += tzc;
+                        } else {
+                            flush_blend_run();
+                            run_start = ti;
+                            run_count = 1;
+                            run_z_min = run_z_max = run_z_sum = tz;
+                            run_cx = tx;
+                            run_cy = ty;
+                            run_cz = tzc;
+                        }
+                    }
                 }
+                flush_blend_run();
             }
         }
 #endif

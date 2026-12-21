@@ -1787,12 +1787,33 @@ void Sound::pcm_cache_invalidate(uint32_t addr, uint32_t bytes)
     }
 }
 
+inline int32_t clamp24(int32_t x)
+{
+#if defined(__arm__) && !defined(__thumb__)
+    int32_t out;
+
+    __asm__("ssat %0, #24, %1" : "=r"(out) : "r"(x));
+    return out;
+#else
+    return x > 8388607 ? 8388607 : x < -8388608 ? -8388608 : x;
+#endif
+}
+
 const int16_t *Sound::pcm_cache_get(const Voice &v)
 {
-    if (!v.loops || v.format != FORMAT_ADPCM ||
-        v.loop_end <= v.loop_start || v.loop_end > PCM_CACHE_MAX_SAMPLES) {
+    if (v.format != FORMAT_ADPCM) {
         return nullptr;
     }
+    if (v.loops) {
+        if (v.loop_end <= v.loop_start || v.loop_end > PCM_CACHE_MAX_SAMPLES) {
+            return nullptr;
+        }
+    } else {
+        if (v.loop_end <= 1 || v.loop_end > 32768U) {
+            return nullptr;
+        }
+    }
+    const uint32_t loop_start_key = v.loops ? v.loop_start : UINT32_MAX;
     const uint32_t byte_len = v.loop_end / 2 + 1;
 
     if (v.start + byte_len >= SOUND_MEMORY) {
@@ -1803,7 +1824,7 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
 
     for (PcmCacheEntry &e : pcm_cache_) {
         if (e.pcm != nullptr && e.start == v.start &&
-            e.loop_start == v.loop_start && e.loop_end == v.loop_end) {
+            e.loop_start == loop_start_key && e.loop_end == v.loop_end) {
             e.used = pcm_cache_clock_;
             return e.pcm;
         }
@@ -1815,7 +1836,7 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
     }
     const uint32_t need_bytes = (v.loop_end + 1) * sizeof(int16_t);
 
-    /* Evict oldest entries until total cached PCM stays under 1 MB. */
+    /* Evict oldest entries until total cached PCM stays under PCM_CACHE_MAX_BYTES. */
     while (pcm_cache_bytes_ + need_bytes > PCM_CACHE_MAX_BYTES) {
         PcmCacheEntry *oldest = nullptr;
 
@@ -1846,13 +1867,13 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
         adpcm_decode(code, val, q);
         pcm[n] = static_cast<int16_t>(val);
     }
-    pcm[v.loop_end] = pcm[v.loop_start];
+    pcm[v.loop_end] = v.loops ? pcm[v.loop_start] : pcm[v.loop_end - 1];
     if (victim->pcm != nullptr) {
         pcm_cache_bytes_ -= victim->pcm_bytes;
         free(victim->pcm);
     }
     victim->start = v.start;
-    victim->loop_start = v.loop_start;
+    victim->loop_start = loop_start_key;
     victim->loop_end = v.loop_end;
     victim->byte_len = byte_len;
     victim->pcm_bytes = need_bytes;
@@ -1925,10 +1946,12 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
     int phase = v.phase;
     float level = static_cast<float>(v.level);
     const float v_gain = v.gain * gain_mul;
-    const bool steady_env =
-        !filtered &&
-        ((phase == PHASE_DECAY2 && v.decay2 == 0.0) ||
-         (phase == PHASE_DECAY1 && v.decay1 == 0.0 && level < static_cast<float>(v.decay_level)));
+    const bool amp_steady =
+        (phase == PHASE_DECAY2 && v.decay2 == 0.0) ||
+        (phase == PHASE_DECAY1 && v.decay1 == 0.0 && level < static_cast<float>(v.decay_level));
+    const bool steady_env = !filtered && amp_steady;
+    const int16_t *__restrict cached_pcm =
+        v.format == FORMAT_ADPCM ? pcm_cache_get(v) : nullptr;
 
     /* Ultra-fast 32-bit 17.15 fixed-point path for ALL steady looping voices
      * (cached ADPCM up to 98304 samples, plus native PCM16 and PCM8 up to
@@ -1938,8 +1961,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
             v.on = false;
             return;
         }
-        const int16_t *__restrict pcm =
-            v.format == FORMAT_ADPCM ? pcm_cache_get(v) : nullptr;
+        const int16_t *__restrict pcm = cached_pcm;
         const bool fast_pcm16 = (v.format == FORMAT_PCM16 && (v.start & 1U) == 0);
         const bool fast_pcm8 = (v.format == FORMAT_PCM8);
 
@@ -2073,6 +2095,156 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
             return;
         }
     }
+    /* Ultra-fast 32-bit 17.15 fixed-point path for steady-filter + steady-amp
+     * cached ADPCM voices (both looping and one-shot): native 32x32->64 smull/
+     * smlal biquad, hoisted constant (gl_q, gr_q), zero per-sample envelope
+     * switch, and inline loop wrap for looping voices. */
+    if (filtered && amp_steady && cached_pcm != nullptr && v.loop_end < 131071U &&
+        (v.loops ? (v.loop_end > v.loop_start) : (v.position < static_cast<double>(v.loop_end) - 1.0))) {
+        int fphase0 = v.filter_phase > PHASE_RELEASE ? PHASE_RELEASE : v.filter_phase;
+        float cutoff = static_cast<float>(v.cutoff);
+        float target0 = static_cast<float>(v.cutoffs[fphase0 + 1]);
+        bool is_sfilt = (fphase0 >= PHASE_DECAY2 && cutoff == target0) ||
+                        (cutoff != target0 && static_cast<float>(v.filter_rates[fphase0]) == 0.0F);
+
+        if (is_sfilt) {
+            if (level >= LEVELS - 1 && phase != PHASE_ATTACK) {
+                v.on = false;
+                return;
+            }
+            int cat = static_cast<int>(cutoff);
+            float fg = static_cast<float>(v.filter_gain);
+            float fb1 = static_cast<float>(v.filter_b1);
+            float fb2 = static_cast<float>(v.filter_b2);
+
+            if (cat != v.filter_at) {
+                float f = static_cast<float>(filter_f(cat));
+                float damp = static_cast<float>(v.damping);
+
+                fg = f * f;
+                fb1 = 2.0F - f * damp - fg;
+                fb2 = 1.0F - f * damp;
+                v.filter_gain = fg;
+                v.filter_b1 = fb1;
+                v.filter_b2 = fb2;
+                v.filter_at = cat;
+            }
+            const int32_t fg_q = static_cast<int32_t>(fg * 16777216.0F + 0.5F);
+            const int32_t fb1_q = static_cast<int32_t>(fb1 * 16777216.0F + 0.5F);
+            const int32_t fb2_q = static_cast<int32_t>(fb2 * 16777216.0F + 0.5F);
+            int32_t iy1 = static_cast<int32_t>(static_cast<float>(v.filter_y1) * 8388608.0F);
+            int32_t iy2 = static_cast<int32_t>(static_cast<float>(v.filter_y2) * 8388608.0F);
+            const float scale = v_gain * envelope_gain(level) * (MASTER * GAIN_SCALE);
+            const int32_t gl_q = clamp_gain_q15(scale * v.direct_left);
+            const int32_t gr_q = clamp_gain_q15(scale * v.direct_right);
+            const uint32_t loop_end_fp = v.loop_end << 15;
+            const uint32_t loop_len_fp = v.loops ? ((v.loop_end - v.loop_start) << 15) : 0U;
+            uint32_t pos = static_cast<uint32_t>(v.position * 32768.0);
+            const uint32_t adv = static_cast<uint32_t>(advance * 32768.0 + 0.5);
+            uint32_t run_count = count;
+
+            if (!v.loops) {
+                const uint32_t safe_end = (v.loop_end - 1U) << 15;
+
+                if (pos >= safe_end) {
+                    run_count = 0;
+                } else if (adv != 0 && static_cast<uint64_t>(pos) + static_cast<uint64_t>(adv) * run_count >= safe_end) {
+                    run_count = (safe_end - 1U - pos) / adv;
+                    if (run_count > count) {
+                        run_count = count;
+                    }
+                }
+            }
+            if (run_count > 0) {
+                uint32_t k = 0;
+
+                while (k < run_count) {
+                    if (v.loops && pos >= loop_end_fp) {
+                        pos -= loop_len_fp;
+                        while (pos >= loop_end_fp) {
+                            pos -= loop_len_fp;
+                        }
+                    }
+                    uint32_t chunk = run_count - k;
+
+                    if (v.loops && adv != 0 &&
+                        static_cast<uint64_t>(pos) + static_cast<uint64_t>(adv) * chunk >= loop_end_fp) {
+                        chunk = (loop_end_fp - 1U - pos) / adv + 1U;
+                        if (chunk > run_count - k) {
+                            chunk = run_count - k;
+                        }
+                    }
+                    const uint32_t end_k = k + chunk;
+
+                    if (gl_q == gr_q) {
+                        for (; k < end_k; k++) {
+                            uint32_t at = pos >> 15;
+                            int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                            int32_t a = cached_pcm[at];
+                            int32_t x = a + (((cached_pcm[at + 1] - a) * frac) >> 15);
+                            int64_t acc = static_cast<int64_t>(fg_q) * (x * 256);
+
+                            acc += static_cast<int64_t>(fb1_q) * iy1;
+                            acc -= static_cast<int64_t>(fb2_q) * iy2;
+                            int32_t iy = clamp24(static_cast<int32_t>(acc >> 24));
+
+                            iy2 = iy1;
+                            iy1 = iy;
+                            int32_t m = ((iy >> 8) * gl_q) >> ACC_SHIFT;
+
+                            left[k] += m;
+                            right[k] += m;
+                            pos += adv;
+                        }
+                    } else {
+                        for (; k < end_k; k++) {
+                            uint32_t at = pos >> 15;
+                            int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                            int32_t a = cached_pcm[at];
+                            int32_t x = a + (((cached_pcm[at + 1] - a) * frac) >> 15);
+                            int64_t acc = static_cast<int64_t>(fg_q) * (x * 256);
+
+                            acc += static_cast<int64_t>(fb1_q) * iy1;
+                            acc -= static_cast<int64_t>(fb2_q) * iy2;
+                            int32_t iy = clamp24(static_cast<int32_t>(acc >> 24));
+
+                            iy2 = iy1;
+                            iy1 = iy;
+                            int32_t iy16 = iy >> 8;
+
+                            left[k] += (iy16 * gl_q) >> ACC_SHIFT;
+                            right[k] += (iy16 * gr_q) >> ACC_SHIFT;
+                            pos += adv;
+                        }
+                    }
+                }
+                if (v.loops && pos >= loop_end_fp) {
+                    pos -= loop_len_fp;
+                    while (pos >= loop_end_fp) {
+                        pos -= loop_len_fp;
+                    }
+                }
+                v.position = static_cast<double>(pos) * (1.0 / 32768.0);
+                v.filter_y1 = static_cast<float>(iy1) * (1.0F / 8388608.0F);
+                v.filter_y2 = static_cast<float>(iy2) * (1.0F / 8388608.0F);
+                if (v.decoded > 0) {
+                    v.decoded = 0;
+                    v.value = 0;
+                    v.quant = ADPCM_LEAST;
+                    v.previous = 0;
+                    v.loop_saved = false;
+                }
+            }
+            for (uint32_t k = run_count; k < count && v.on; k++) {
+                float fl = 0.0F, fr = 0.0F;
+
+                voice_frame(v, fl, fr);
+                left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
+                right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
+            }
+            return;
+        }
+    }
     if (v.position >= static_cast<double>(v.loop_end) - 1.0) {
         for (uint32_t k = 0; k < count && v.on; k++) {
             float fl = 0.0F, fr = 0.0F;
@@ -2118,8 +2290,6 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
     uint32_t decoded = v.decoded;
     int32_t value = v.value, quant = v.quant, previous = v.previous;
     const float gain = v_gain, to_left = v.direct_left, to_right = v.direct_right;
-    const int16_t *__restrict cached_pcm =
-        (v.loops && v.format == FORMAT_ADPCM) ? pcm_cache_get(v) : nullptr;
 
     auto decode_sample = [&](uint32_t at, int32_t &a_out, int32_t &b_out) {
         if (v.format == FORMAT_ADPCM) {
@@ -2388,12 +2558,11 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
                     v.on = false;
                     break;
                 }
-                int32_t iy = static_cast<int32_t>(
-                    ((static_cast<int64_t>(fg_q) << 8) * x +
-                     static_cast<int64_t>(fb1_q) * iy1 -
-                     static_cast<int64_t>(fb2_q) * iy2) >> 24);
-                if (iy > 16777215) iy = 16777215;
-                else if (iy < -16777215) iy = -16777215;
+                int64_t acc = static_cast<int64_t>(fg_q) * (x * 256);
+
+                acc += static_cast<int64_t>(fb1_q) * iy1;
+                acc -= static_cast<int64_t>(fb2_q) * iy2;
+                int32_t iy = clamp24(static_cast<int32_t>(acc >> 24));
                 iy2 = iy1;
                 iy1 = iy;
                 int32_t env_q = env_q15[static_cast<int>(level)];
@@ -2416,7 +2585,12 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
                 int32_t frac15 = static_cast<int32_t>(static_cast<uint32_t>(pos_fp) >> 17);
                 int32_t a, b;
 
-                decode_sample(at, a, b);
+                if (cached_pcm != nullptr) {
+                    a = cached_pcm[at];
+                    b = cached_pcm[at + 1];
+                } else {
+                    decode_sample(at, a, b);
+                }
                 float x = static_cast<float>(a + (((b - a) * frac15) >> 15)) * (1.0F / 32768.0F);
 
                 switch (phase) {
