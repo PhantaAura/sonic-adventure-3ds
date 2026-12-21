@@ -1290,23 +1290,53 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                 const uint32_t first_off = burst_words - 14;
                 uint32_t last_first = p.first;
                 uint32_t last_count = p.count;
+                uint32_t cur_reserved = s.reserved;
                 uint32_t burst_draws = 0;
                 uint32_t burst_binds = 0;
+                struct Words8 {
+                    uint32_t w[8];
+                };
+                struct Words22 {
+                    uint32_t w[22];
+                };
+                struct Words28 {
+                    uint32_t w[28];
+                };
 
                 while (idx + 1 < placed.size()) {
                     const Placed &np = placed[idx + 1];
                     const pc::State &ns = np.batch->state;
 
                     if (((ns.flags ^ s.flags) & STATE_FLAGS_MASK) != 0 ||
-                        (lit && ns.reserved != s.reserved) ||
                         ns.texture == 0 || ns.texture > b.textures.size() ||
                         ns.blend != s.blend || ns.src != s.src || ns.dst != s.dst ||
                         ns.depth != s.depth || ns.depth_write != s.depth_write ||
                         ns.cull != s.cull || np.count == 0 || np.count % 3 != 0) {
                         break;
                     }
-                    if (ns.texture == bound && ns.sample == sampled) {
-                        if (np.first == last_first + last_count &&
+                    const bool world_changed = lit && ns.reserved != cur_reserved;
+                    const bool tex_same = (ns.texture == bound && ns.sample == sampled);
+
+                    if (world_changed) {
+                        const uint32_t need_words =
+                            (need_env ? 34U : 26U) + (tex_same ? 22U : burst_words);
+
+                        if (gpuCmdBufOffset + need_words >= cmdbuf_limit) {
+                            break;
+                        }
+                        if (!resident_rows(b, b.scene.resident_world(ns.reserved),
+                                           b.scene.resident_light(ns.reserved),
+                                           resident_made, need_env)) {
+                            break;
+                        }
+                        send_resident_uniforms(b, resident_made, need_env);
+                        cur_reserved = ns.reserved;
+                        placed_world = 2 + (int)cur_reserved;
+                        resident_env_ready = need_env;
+                    }
+                    if (tex_same) {
+                        if (!world_changed &&
+                            np.first == last_first + last_count &&
                             last_count <= 65535U - np.count && np.count <= 65535U) {
                             gpuCmdBuf[gpuCmdBufOffset - 16] += np.count;
                             last_count += np.count;
@@ -1317,7 +1347,8 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                             break;
                         }
                         uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
-                        memcpy(dst, b_tail + draw_off, 22 * sizeof(uint32_t));
+                        *reinterpret_cast<Words22 *>(dst) =
+                            *reinterpret_cast<const Words22 *>(b_tail + draw_off);
                         dst[6] = np.count;
                         dst[8] = np.first;
                         gpuCmdBufOffset += 22;
@@ -1352,8 +1383,14 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                         nt.last_sample = ns.sample;
                     }
                     uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
-                    memcpy(dst, nt.commands.words, 8 * sizeof(uint32_t));
-                    memcpy(dst + 8, b_tail, b_tlen * sizeof(uint32_t));
+                    *reinterpret_cast<Words8 *>(dst) =
+                        *reinterpret_cast<const Words8 *>(nt.commands.words);
+                    if (b_tlen == 28) {
+                        *reinterpret_cast<Words28 *>(dst + 8) =
+                            *reinterpret_cast<const Words28 *>(b_tail);
+                    } else {
+                        memcpy(dst + 8, b_tail, b_tlen * sizeof(uint32_t));
+                    }
                     dst[count_off] = np.count;
                     dst[first_off] = np.first;
                     gpuCmdBufOffset += burst_words;
@@ -2379,12 +2416,21 @@ void render(Backend &b)
         const uint64_t *bk = bkeys.data();
         const size_t bn = bkeys.size();
         uint16_t top_bstate = UINT16_MAX, under_bstate = UINT16_MAX;
+        uint16_t cached_sidx = UINT16_MAX;
+        uint32_t cached_flags = 0;
+        constexpr uint32_t BOUNDED_BOTH = pc::BATCH_BOUNDED_WORLD | pc::BATCH_BOUNDED_UV;
 
         for (size_t bi = 0; bi < bn; bi++) {
+            if (bi + 2 < bn) {
+                __builtin_prefetch(&bl[static_cast<uint32_t>(bk[bi + 2]) & 0x7fffffffU], 0, 0);
+            }
             const pc::BlendTriangle &t = bl[static_cast<uint32_t>(bk[bi]) & 0x7fffffffU];
-            const pc::State &st = bs[t.state_idx];
-            const bool screen = (st.flags & pc::BATCH_SCREEN) != 0;
+            const uint16_t sidx = t.state_idx;
 
+            if (sidx != cached_sidx) {
+                cached_sidx = sidx;
+                cached_flags = bs[sidx].flags;
+            }
             if (sent + 3 > most_corners) {
                 uint32_t skipped = static_cast<uint32_t>(bn - bi);
 
@@ -2394,8 +2440,51 @@ void render(Backend &b)
                 break;
             }
             Corner *__restrict to = &b.corners[sent];
-            bool to_under = screen && play && sa3ds_hud_bottom &&
-                            (st.flags & pc::BATCH_SPRITE_2D);
+
+            if ((cached_flags & pc::BATCH_SCREEN) == 0) {
+                for (int k = 0; k < 3; k++) {
+                    const pc::Vertex &v = t.corners[k];
+
+                    to[k].at[0] = v.at[0] - cx;
+                    to[k].at[1] = v.at[1] - cy;
+                    to[k].at[2] = v.at[2] - cz;
+                    to[k].at[3] = 1.0F;
+                    to[k].uv[0] = v.uv[0];
+                    to[k].uv[1] = v.uv[1];
+                    to[k].color = v.base;
+                }
+                if (!bounded_camera || (cached_flags & BOUNDED_BOTH) != BOUNDED_BOTH) {
+                    bool positions_bounded = bounded_camera && (cached_flags & pc::BATCH_BOUNDED_WORLD);
+                    bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;
+
+                    guard(to, 3, b.ahead, positions_bounded, uv_bounded);
+                }
+                if (sidx == top_bstate) {
+                    top.back().count += 3;
+                } else {
+                    const pc::State &st = bs[sidx];
+
+                    if (!top.empty() && top.back().first + top.back().count == sent &&
+                        !(top.back().batch->state.flags & pc::BATCH_RESIDENT) &&
+                        same_state_words(top.back().batch->state, st)) {
+                        top.back().count += 3;
+                    } else {
+                        pc::Batch nb;
+
+                        nb.state = st;
+                        nb.first = sent;
+                        nb.count = 3;
+                        blend_batches.push_back(nb);
+                        top.push_back(Placed{&blend_batches.back(), sent, 3});
+                    }
+                    top_bstate = sidx;
+                }
+                sent += 3;
+                continue;
+            }
+            const pc::State &st = bs[sidx];
+            bool to_under = play && sa3ds_hud_bottom &&
+                            (cached_flags & pc::BATCH_SPRITE_2D);
 
             if (to_under) {
                 float x = (t.corners[0].at[0] + t.corners[1].at[0] + t.corners[2].at[0]) / 3.0F;
@@ -2405,8 +2494,8 @@ void render(Backend &b)
                     place_bottom(t.corners[k], x > 320.0F, y > 240.0F, to[k]);
                 }
                 guard(to, 3, screen_safe);
-            } else if (screen) {
-                if (play && (st.flags & pc::BATCH_SPRITE_2D)) {
+            } else {
+                if (play && (cached_flags & pc::BATCH_SPRITE_2D)) {
                     float x = (t.corners[0].at[0] + t.corners[1].at[0] + t.corners[2].at[0]) / 3.0F;
                     float y = (t.corners[0].at[1] + t.corners[1].at[1] + t.corners[2].at[1]) / 3.0F;
                     float ax = x < 640.0F / 3.0F ? 0.0F : x > 1280.0F / 3.0F ? 640.0F : 320.0F;
@@ -2424,35 +2513,17 @@ void render(Backend &b)
                         place(t.corners[k], true, u.view, b.lens, b.camera, to[k]);
                     }
                 }
-                bool uv_bounded = (st.flags & pc::BATCH_BOUNDED_UV) != 0;
+                bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;
                 guard(to, 3, screen_safe, false, uv_bounded);
-            } else {
-                for (int k = 0; k < 3; k++) {
-                    const pc::Vertex &v = t.corners[k];
-
-                    to[k].at[0] = v.at[0] - cx;
-                    to[k].at[1] = v.at[1] - cy;
-                    to[k].at[2] = v.at[2] - cz;
-                    to[k].at[3] = 1.0F;
-                    to[k].uv[0] = v.uv[0];
-                    to[k].uv[1] = v.uv[1];
-                    to[k].color = v.base;
-                }
-                bool positions_bounded = bounded_camera && (st.flags & pc::BATCH_BOUNDED_WORLD);
-                bool uv_bounded = (st.flags & pc::BATCH_BOUNDED_UV) != 0;
-
-                if (!positions_bounded || !uv_bounded) {
-                    guard(to, 3, b.ahead, positions_bounded, uv_bounded);
-                }
             }
             auto &list = to_under ? under : top;
             uint16_t &last_idx = to_under ? under_bstate : top_bstate;
 
             if (!list.empty() && list.back().first + list.back().count == sent &&
                 !(list.back().batch->state.flags & pc::BATCH_RESIDENT) &&
-                (t.state_idx == last_idx || same_state_words(list.back().batch->state, st))) {
+                (sidx == last_idx || same_state_words(list.back().batch->state, st))) {
                 list.back().count += 3;
-                last_idx = t.state_idx;
+                last_idx = sidx;
             } else {
                 pc::Batch nb;
 
@@ -2461,7 +2532,7 @@ void render(Backend &b)
                 nb.count = 3;
                 blend_batches.push_back(nb);
                 list.push_back(Placed{&blend_batches.back(), sent, 3});
-                last_idx = t.state_idx;
+                last_idx = sidx;
             }
             sent += 3;
         }

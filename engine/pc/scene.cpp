@@ -582,54 +582,84 @@ bool Scene::replay(uint64_t key, const sa_draw &d, const sa_shade &shade)
     }
     now.blends = static_cast<uint32_t>(blend_list_.size());
     /* A placing's blend triangles are contiguous in the retained picture.
-     * Copy that span once, then refresh only the depths if the view Z row
-     * changed since the previous picture. */
+     * Fuse copy, blend_states_ remap, and own_z refresh into ONE streaming pass
+     * to avoid 3x L1 cache thrashing across the 80B BlendTriangle buffer. */
     if (was.blend_count != 0) {
-        blend_list_.resize(now.blends + was.blend_count);
-        memcpy(blend_list_.data() + now.blends, last_blend_list_.data() + was.blends,
-               was.blend_count * sizeof(BlendTriangle));
+        const uint32_t bc = was.blend_count;
+        blend_list_.resize(now.blends + bc);
+        const BlendTriangle *__restrict src = last_blend_list_.data() + was.blends;
+        BlendTriangle *__restrict dst = blend_list_.data() + now.blends;
 #ifdef SA_3DS
-        BlendTriangle *dst_s = blend_list_.data() + now.blends;
         uint16_t prev_old = UINT16_MAX, prev_new = 0;
 
-        for (uint32_t i = 0; i < was.blend_count; i++) {
-            uint16_t old_idx = dst_s[i].state_idx;
+        if (same_view_z_) {
+            for (uint32_t i = 0; i < bc; i++) {
+                if (i + 2 < bc) {
+                    __builtin_prefetch(&src[i + 2], 0, 0);
+                }
+                BlendTriangle t = src[i];
+                uint16_t old_idx = t.state_idx;
 
-            if (old_idx != prev_old) {
-                prev_old = old_idx;
-                prev_new = add_blend_state(last_blend_states_[old_idx]);
+                if (old_idx != prev_old) {
+                    prev_old = old_idx;
+                    prev_new = add_blend_state(last_blend_states_[old_idx]);
+                }
+                t.state_idx = prev_new;
+                dst[i] = t;
             }
-            dst_s[i].state_idx = prev_new;
+        } else {
+            const float *v = look();
+            const float third = 1.0F / 3.0F;
+            const float v8_3 = v[8] * third, v9_3 = v[9] * third, v10_3 = v[10] * third;
+            const float v11 = v[11];
+
+            for (uint32_t i = 0; i < bc; i++) {
+                if (i + 2 < bc) {
+                    __builtin_prefetch(&src[i + 2], 0, 0);
+                }
+                BlendTriangle t = src[i];
+                uint16_t old_idx = t.state_idx;
+
+                if (old_idx != prev_old) {
+                    prev_old = old_idx;
+                    prev_new = add_blend_state(last_blend_states_[old_idx]);
+                }
+                t.state_idx = prev_new;
+                const float *a = t.corners[0].at;
+                const float *b = t.corners[1].at;
+                const float *c = t.corners[2].at;
+
+                t.own_z = v8_3 * (a[0] + b[0] + c[0]) +
+                          v9_3 * (a[1] + b[1] + c[1]) +
+                          v10_3 * (a[2] + b[2] + c[2]) +
+                          v11;
+                dst[i] = t;
+            }
         }
-#endif
+#else
+        memcpy(dst, src, bc * sizeof(BlendTriangle));
         if (!same_view_z_) {
             const float *w = d.object_to_world;
             const float *v = look();
             const float v8 = v[8], v9 = v[9], v10 = v[10], v11 = v[11];
-#ifndef SA_3DS
             const float draw_z = v8 * w[3] + v9 * w[7] + v10 * w[11] + v11;
-#else
-            (void)w;
-#endif
             const float third = 1.0F / 3.0F;
             const float v8_3 = v8 * third, v9_3 = v9 * third, v10_3 = v10 * third;
-            BlendTriangle *dst = blend_list_.data() + now.blends;
 
-            for (uint32_t i = 0; i < was.blend_count; i++) {
+            for (uint32_t i = 0; i < bc; i++) {
                 BlendTriangle &t = dst[i];
                 const float *a = t.corners[0].at;
                 const float *b = t.corners[1].at;
                 const float *c = t.corners[2].at;
 
-#ifndef SA_3DS
                 t.draw_z = draw_z;
-#endif
                 t.own_z = v8_3 * (a[0] + b[0] + c[0]) +
                           v9_3 * (a[1] + b[1] + c[1]) +
                           v10_3 * (a[2] + b[2] + c[2]) +
                           v11;
             }
         }
+#endif
     }
     triangle_count_ += was.triangles;
     reused_points_ += was.points;
@@ -913,7 +943,7 @@ void Scene::cache_release(CacheItem &item)
         cache_owners_[item.page + i] = 0;
     }
     item.count = 0;
-    item.materials = nullptr;
+    item.mat_hash = 0;
     item.has_blend = 0;
     item.spans.clear();
 }
@@ -981,9 +1011,20 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
     }
     nearest = true;
 #endif
-    /* 2-way set-associative lookup keyed by (mesh.serial, materials) so two
-     * draws sharing the same mesh with different material lists never evict
-     * each other. */
+    /* 2-way set-associative lookup keyed by (mesh.serial, layout-relevant
+     * material flags hash) so animated materials whose pointer changes each
+     * frame still hit without re-uploading or falling back to CPU. */
+    uint32_t mhash =
+        mesh.materials ^ ((shade.flags & SA_SHADE_NO_DEPTH_WRITE) ? 0x80000000U : 0U);
+
+    if (materials != nullptr) {
+        for (uint32_t m = 0; m < mesh.materials; m++) {
+            uint32_t mf = materials[m].flags &
+                          (SA_MAT_BLEND | SA_MAT_ENV | SA_MAT_WHITE | SA_MAT_DECAL |
+                           SA_MAT_CONSTANT);
+            mhash = mhash * 33U ^ mf;
+        }
+    }
     uint32_t idx0 = (static_cast<uint32_t>(mesh.serial) * 2U) & (RESIDENT_CACHE_SLOTS - 2U);
     CacheItem *slot_ptr = nullptr;
     bool hit = false;
@@ -991,7 +1032,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
     for (uint32_t w = 0; w < 2; w++) {
         CacheItem &cand = cache_items_[idx0 + w];
 
-        if (cand.serial == mesh.serial && cand.count != 0 && cand.materials == materials) {
+        if (cand.serial == mesh.serial && cand.count != 0 && cand.mat_hash == mhash) {
             slot_ptr = &cand;
             hit = true;
             break;
@@ -1166,7 +1207,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
             return false;
         }
         item.count = static_cast<uint16_t>(opaque_corners);
-        item.materials = materials;
+        item.mat_hash = mhash;
         item.has_blend = blend_sets != 0 ? 1 : 0;
         resident_uploaded_ += opaque_corners;
     }
@@ -1528,14 +1569,24 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
     bool want_normal = shade.mode == SA_SHADE_LIGHTS && lights != nullptr;
     bool want_env = false;
     {
-        const uint8_t *scan = mesh.sets;
+        bool any_mat_env = false;
 
-        for (uint32_t set = 0; set < mesh.meshsets && !want_env; set++) {
-            sa_meshset head;
+        for (uint32_t m = 0; m < mesh.materials; m++) {
+            if ((materials[m].flags & SA_MAT_ENV) != 0) {
+                any_mat_env = true;
+                break;
+            }
+        }
+        if (any_mat_env) {
+            const uint8_t *scan = mesh.sets;
 
-            memcpy(&head, scan, sizeof head);
-            want_env = (materials[head.material].flags & SA_MAT_ENV) != 0;
-            scan += meshset_bytes(head);
+            for (uint32_t set = 0; set < mesh.meshsets && !want_env; set++) {
+                sa_meshset head;
+
+                memcpy(&head, scan, sizeof head);
+                want_env = (materials[head.material].flags & SA_MAT_ENV) != 0;
+                scan += meshset_bytes(head);
+            }
         }
     }
     uint64_t key = 0;

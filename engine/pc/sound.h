@@ -233,6 +233,21 @@ private:
     int32_t loop_first(Voice &voice);
     void voice_frame(Voice &voice, float &left, float &right);
 #ifdef SA_3DS
+    static constexpr uint32_t PCM_CACHE_SLOTS = 16;
+    static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 32768;
+    struct PcmCacheEntry {
+        uint32_t start = 0;
+        uint32_t loop_start = 0;
+        uint32_t loop_end = 0;
+        uint32_t byte_len = 0;
+        uint32_t used = 0;
+        int16_t *pcm = nullptr;
+    };
+    PcmCacheEntry pcm_cache_[PCM_CACHE_SLOTS] = {};
+    uint32_t pcm_cache_clock_ = 0;
+    const int16_t *pcm_cache_get(const Voice &v);
+    void pcm_cache_invalidate(uint32_t addr, uint32_t bytes);
+    void pcm_cache_clear();
     void voice_block(Voice &voice, int32_t *__restrict left, int32_t *__restrict right,
                      uint32_t count);
     void stream_block(Stream &stream, int32_t *__restrict left, int32_t *__restrict right,

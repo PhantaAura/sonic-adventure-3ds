@@ -303,7 +303,7 @@ private:
     };
     struct CacheItem {
         uint64_t serial = 0;
-        const sa_material *materials = nullptr;
+        uint32_t mat_hash = 0;
         uint32_t seen = 0;
         uint16_t page = 0;
         uint16_t count = 0;

@@ -1566,8 +1566,32 @@ static int halves_same(const uint32_t *a, const uint32_t *b, size_t count)
 static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 {
     enum { PALETTE_WORDS = SA_CAP_PALETTE_ENTRIES * 2 };
-    const size_t unlit = SA_CAP_PALETTES_COUNT * PALETTE_WORDS;
     const size_t from = palette * PALETTE_WORDS;
+#ifdef SA_3DS
+    /* On 3DS only the 8 palettes' base colors (even words) are used; specular
+     * offset words and SA_CAP_UNLIT_OFFSETS are never read by the 3DS backend
+     * or Scene. Palettes only change during task step(), never inside draw(). */
+    (void)points;
+    (void)specular;
+    uint32_t halves = 1U << (2 * palette);
+
+    if (pal_step_seen == step_gen && (pal_step_blocks & halves) != 0) {
+        return;
+    }
+    if (!halves_same((const uint32_t *)&palettes_words[from],
+                     (const uint32_t *)&sa1_live_colors[from], PALETTE_WORDS / 2)) {
+        sa3ds_palette_versions++;
+        snap_palettes();
+        halves = 0x3ffffU;
+    }
+    if (pal_step_seen != step_gen) {
+        pal_step_seen = step_gen;
+        pal_step_blocks = 0;
+    }
+    pal_step_blocks |= halves;
+    return;
+#else
+    const size_t unlit = SA_CAP_PALETTES_COUNT * PALETTE_WORDS;
     size_t offsets = points < 0                      ? 0
                      : points > SA_CAP_UNLIT_OFFSETS ? SA_CAP_UNLIT_OFFSETS
                                                      : (size_t)points;
@@ -1612,9 +1636,6 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
     }
     if (!same || (!off_cached &&
                   !words_same(&palettes_words[unlit], &sa1_live_colors[unlit], offsets))) {
-#ifdef SA_3DS
-        sa3ds_palette_versions++;
-#endif
         snap_palettes();
         /* the snapshot now holds every word */
         halves = 0x3ffffU;
@@ -1634,6 +1655,7 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
         palettes_blocks |= halves;
         palettes_offsets = offsets > palettes_offsets ? offsets : palettes_offsets;
     }
+#endif
 }
 
 /* camera.h's camera_control, as far as a cut reads it, laid out by the
