@@ -1721,7 +1721,7 @@ void Sound::voice_block(Voice &v, float *__restrict left, float *__restrict righ
     bool fast = v.format == FORMAT_ADPCM && !nonzero(v.pitch_depth) &&
                 !nonzero(v.level_depth) && v.loop_end > 1 &&
                 v.start + v.loop_end / 2 + 1 < SOUND_MEMORY &&
-                advance >= 0 &&
+                advance >= 0 && advance < 256.0 && v.position >= 0 &&
                 v.position + advance * (count + 1) + 1 < static_cast<double>(v.loop_end) - 1;
 
     if (!fast) {
@@ -1731,20 +1731,146 @@ void Sound::voice_block(Voice &v, float *__restrict left, float *__restrict righ
         return;
     }
     const uint8_t *memory = memory_ + v.start;
-    double pos = v.position, level = v.level;
-    int phase = v.phase;
+    uint64_t pos_fp = static_cast<uint64_t>(v.position * 4294967296.0);
+    const uint64_t adv_fp = static_cast<uint64_t>(advance * 4294967296.0);
     uint32_t decoded = v.decoded;
     int32_t value = v.value, quant = v.quant, previous = v.previous;
     const float gain = v.gain, to_left = v.direct_left, to_right = v.direct_right;
     const bool filtered = v.filtered;
-    double cutoff = v.cutoff, y1 = v.filter_y1, y2 = v.filter_y2;
-    double fg = v.filter_gain, fb1 = v.filter_b1, fb2 = v.filter_b2;
-    int filter_phase = v.filter_phase, filter_at = v.filter_at;
-    uint32_t k = 0;
+    int phase = v.phase;
+    float level = static_cast<float>(v.level);
+    const bool steady_env =
+        !filtered &&
+        ((phase == PHASE_DECAY2 && v.decay2 == 0.0) ||
+         (phase == PHASE_DECAY1 && v.decay1 == 0.0 && level < static_cast<float>(v.decay_level)));
 
-    for (; k < count; k++) {
-        uint32_t at = static_cast<uint32_t>(pos);
-        double frac = pos - at;
+    if (steady_env) {
+        if (level >= LEVELS - 1 && phase != PHASE_ATTACK) {
+            v.on = false;
+            return;
+        }
+        const float scale = gain * envelope_gain(level) * (1.0F / 32768.0F);
+        const float gl = scale * to_left;
+        const float gr = scale * to_right;
+
+        for (uint32_t k = 0; k < count; k++) {
+            uint32_t at = static_cast<uint32_t>(pos_fp >> 32);
+            float frac = static_cast<float>(static_cast<uint32_t>(pos_fp)) * (1.0F / 4294967296.0F);
+
+            while (decoded <= at + 1) {
+                uint32_t n = decoded;
+
+                if (v.loops && n == v.loop_start && !v.loop_saved) {
+                    v.loop_value = value;
+                    v.loop_quant = quant;
+                    v.loop_saved = true;
+                }
+                uint32_t code = (memory[n >> 1] >> ((n & 1) << 2)) & 15;
+
+                previous = value;
+                adpcm_decode(code, value, quant);
+                decoded++;
+            }
+            int32_t b = at + 2 == decoded ? value : previous;
+            int32_t a = previous;
+            float x = static_cast<float>(a) + static_cast<float>(b - a) * frac;
+
+            left[k] += x * gl;
+            right[k] += x * gr;
+            pos_fp += adv_fp;
+        }
+        v.position = static_cast<double>(pos_fp) * (1.0 / 4294967296.0);
+        v.decoded = decoded;
+        v.value = value;
+        v.quant = quant;
+        v.previous = previous;
+        return;
+    }
+
+    const float attack = static_cast<float>(v.attack);
+    const float decay1 = static_cast<float>(v.decay1);
+    const float decay2 = static_cast<float>(v.decay2);
+    const float release = static_cast<float>(v.release);
+    const float decay_level = static_cast<float>(v.decay_level);
+    const float gl_base = gain * to_left * (1.0F / 32768.0F);
+    const float gr_base = gain * to_right * (1.0F / 32768.0F);
+
+    if (!filtered) {
+        for (uint32_t k = 0; k < count; k++) {
+            uint32_t at = static_cast<uint32_t>(pos_fp >> 32);
+            float frac = static_cast<float>(static_cast<uint32_t>(pos_fp)) * (1.0F / 4294967296.0F);
+
+            while (decoded <= at + 1) {
+                uint32_t n = decoded;
+
+                if (v.loops && n == v.loop_start && !v.loop_saved) {
+                    v.loop_value = value;
+                    v.loop_quant = quant;
+                    v.loop_saved = true;
+                }
+                uint32_t code = (memory[n >> 1] >> ((n & 1) << 2)) & 15;
+
+                previous = value;
+                adpcm_decode(code, value, quant);
+                decoded++;
+            }
+            int32_t b = at + 2 == decoded ? value : previous;
+            int32_t a = previous;
+            float x = static_cast<float>(a) + static_cast<float>(b - a) * frac;
+
+            switch (phase) {
+            case PHASE_ATTACK:
+                level -= attack;
+                if (level <= 0.0F) {
+                    level = 0.0F;
+                    phase = PHASE_DECAY1;
+                }
+                break;
+            case PHASE_DECAY1:
+                level += decay1;
+                if (level >= decay_level) {
+                    phase = PHASE_DECAY2;
+                }
+                break;
+            case PHASE_DECAY2:
+                level += decay2;
+                break;
+            default:
+                level += release;
+                break;
+            }
+            if (level >= LEVELS - 1 && phase != PHASE_ATTACK) {
+                v.on = false;
+                break;
+            }
+            float env = envelope_gain(level);
+            float out = x * env;
+
+            left[k] += out * gl_base;
+            right[k] += out * gr_base;
+            pos_fp += adv_fp;
+        }
+        v.position = static_cast<double>(pos_fp) * (1.0 / 4294967296.0);
+        v.level = level;
+        v.phase = phase;
+        v.decoded = decoded;
+        v.value = value;
+        v.quant = quant;
+        v.previous = previous;
+        return;
+    }
+
+    float cutoff = static_cast<float>(v.cutoff);
+    float y1 = static_cast<float>(v.filter_y1), y2 = static_cast<float>(v.filter_y2);
+    float fg = static_cast<float>(v.filter_gain), fb1 = static_cast<float>(v.filter_b1),
+          fb2 = static_cast<float>(v.filter_b2);
+    int filter_phase = v.filter_phase, filter_at = v.filter_at;
+    const float damping = static_cast<float>(v.damping);
+    const float gl_f = gain * to_left, gr_f = gain * to_right;
+
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t at = static_cast<uint32_t>(pos_fp >> 32);
+        float frac = static_cast<float>(static_cast<uint32_t>(pos_fp)) * (1.0F / 4294967296.0F);
 
         while (decoded <= at + 1) {
             uint32_t n = decoded;
@@ -1754,7 +1880,7 @@ void Sound::voice_block(Voice &v, float *__restrict left, float *__restrict righ
                 v.loop_quant = quant;
                 v.loop_saved = true;
             }
-            uint32_t code = memory[n / 2] >> (n & 1 ? 4 : 0) & 15;
+            uint32_t code = (memory[n >> 1] >> ((n & 1) << 2)) & 15;
 
             previous = value;
             adpcm_decode(code, value, quant);
@@ -1762,71 +1888,67 @@ void Sound::voice_block(Voice &v, float *__restrict left, float *__restrict righ
         }
         int32_t b = at + 2 == decoded ? value : previous;
         int32_t a = previous;
-        float x = (static_cast<float>(a) + static_cast<float>(b - a) * static_cast<float>(frac)) *
-                  (1.0F / 32768.0F);
+        float x = (static_cast<float>(a) + static_cast<float>(b - a) * frac) * (1.0F / 32768.0F);
 
         switch (phase) {
         case PHASE_ATTACK:
-            level -= v.attack;
-            if (level <= 0) {
-                level = 0;
+            level -= attack;
+            if (level <= 0.0F) {
+                level = 0.0F;
                 phase = PHASE_DECAY1;
             }
             break;
         case PHASE_DECAY1:
-            level += v.decay1;
-            if (level >= v.decay_level) {
+            level += decay1;
+            if (level >= decay_level) {
                 phase = PHASE_DECAY2;
             }
             break;
         case PHASE_DECAY2:
-            level += v.decay2;
+            level += decay2;
             break;
         default:
-            level += v.release;
+            level += release;
             break;
         }
         if (level >= LEVELS - 1 && phase != PHASE_ATTACK) {
             v.on = false;
             break;
         }
-        if (filtered) {
-            int fphase = filter_phase > PHASE_RELEASE ? PHASE_RELEASE : filter_phase;
-            double target = v.cutoffs[fphase + 1];
-            double rate = v.filter_rates[fphase];
+        int fphase = filter_phase > PHASE_RELEASE ? PHASE_RELEASE : filter_phase;
+        float target = static_cast<float>(v.cutoffs[fphase + 1]);
+        float rate = static_cast<float>(v.filter_rates[fphase]);
 
-            if (cutoff < target) {
-                cutoff = cutoff + rate < target ? cutoff + rate : target;
-            } else if (cutoff > target) {
-                cutoff = cutoff - rate > target ? cutoff - rate : target;
-            }
-            if (cutoff == target && fphase < PHASE_DECAY2) {
-                filter_phase++;
-            }
-            int cat = static_cast<int>(cutoff);
-
-            if (cat != filter_at) {
-                double f = filter_f(cat);
-
-                fg = f * f;
-                fb1 = 2 - f * v.damping - f * f;
-                fb2 = 1 - f * v.damping;
-                filter_at = cat;
-            }
-            double y = fg * x + fb1 * y1 - fb2 * y2;
-
-            y = y > 1 ? 1 : y < -1 ? -1 : y;
-            y2 = y1;
-            y1 = y;
-            x = static_cast<float>(y);
+        if (cutoff < target) {
+            cutoff = cutoff + rate < target ? cutoff + rate : target;
+        } else if (cutoff > target) {
+            cutoff = cutoff - rate > target ? cutoff - rate : target;
         }
-        float out = x * gain * envelope_gain(level);
+        if (cutoff == target && fphase < PHASE_DECAY2) {
+            filter_phase++;
+        }
+        int cat = static_cast<int>(cutoff);
 
-        left[k] += out * to_left;
-        right[k] += out * to_right;
-        pos += advance;
+        if (cat != filter_at) {
+            float f = static_cast<float>(filter_f(cat));
+
+            fg = f * f;
+            fb1 = 2.0F - f * damping - fg;
+            fb2 = 1.0F - f * damping;
+            filter_at = cat;
+        }
+        float y = fg * x + fb1 * y1 - fb2 * y2;
+
+        y = y > 1.0F ? 1.0F : y < -1.0F ? -1.0F : y;
+        y2 = y1;
+        y1 = y;
+        float out = y * envelope_gain(level);
+
+        left[k] += out * gl_f;
+        right[k] += out * gr_f;
+        pos_fp += adv_fp;
     }
-    v.position = pos;
+    v.position = static_cast<double>(pos_fp) * (1.0 / 4294967296.0);
     v.level = level;
     v.phase = phase;
     v.decoded = decoded;
@@ -1841,6 +1963,67 @@ void Sound::voice_block(Voice &v, float *__restrict left, float *__restrict righ
     v.filter_b2 = fb2;
     v.filter_phase = filter_phase;
     v.filter_at = filter_at;
+}
+
+void Sound::stream_block(Stream &s, float *__restrict left, float *__restrict right,
+                         uint32_t count)
+{
+    uint32_t k = 0;
+
+    if (s.lead >= 1.0) {
+        uint32_t skip = static_cast<uint32_t>(s.lead);
+
+        if (skip >= count) {
+            s.lead -= count;
+            return;
+        }
+        s.lead -= skip;
+        k = skip;
+    }
+    const uint32_t right_channel = s.channels > 1 ? 1 : 0;
+    const float scale = s.gain * (1.0F / 32768.0F);
+    const bool mono_stereo = mono_ && right_channel != 0;
+    uint64_t pos_fp = static_cast<uint64_t>(s.position * 4294967296.0);
+    const uint64_t step_fp = static_cast<uint64_t>(s.rate * RATE_PER * 4294967296.0);
+    int16_t cur0 = s.current[0], cur1 = s.current[right_channel];
+    int16_t fol0 = s.following[0], fol1 = s.following[right_channel];
+
+    for (; k < count; k++) {
+        float frac = static_cast<float>(static_cast<uint32_t>(pos_fp)) * (1.0F / 4294967296.0F);
+        float ls = static_cast<float>(cur0) + static_cast<float>(fol0 - cur0) * frac;
+        float rs = static_cast<float>(cur1) + static_cast<float>(fol1 - cur1) * frac;
+
+        if (mono_stereo) {
+            float m = (ls + rs) * scale;
+
+            left[k] += m;
+            right[k] += m;
+        } else {
+            left[k] += ls * scale;
+            right[k] += rs * scale;
+        }
+        pos_fp += step_fp;
+        while (pos_fp >= (1ULL << 32)) {
+            pos_fp -= (1ULL << 32);
+            s.current[0] = s.following[0];
+            s.current[1] = s.following[1];
+            if (s.ending) {
+                s.playing = false;
+                s.position = static_cast<double>(pos_fp) * (1.0 / 4294967296.0);
+                return;
+            }
+            s.ending = !stream_take(s, s.following);
+            if (s.ending) {
+                s.following[0] = s.current[0];
+                s.following[1] = s.current[1];
+            }
+            cur0 = s.current[0];
+            cur1 = s.current[right_channel];
+            fol0 = s.following[0];
+            fol1 = s.following[right_channel];
+        }
+    }
+    s.position = static_cast<double>(pos_fp) * (1.0 / 4294967296.0);
 }
 
 /* whether a sequence of port fires anything the frame after one whose tick
@@ -1883,22 +2066,23 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
             if (!(q.playing || q.holding)) {
                 continue;
             }
+            const double inv = q.frames > 0 ? 1.0 / q.frames : 0.0;
             double tick = q.tick;
             uint32_t quiet = 1;
 
             while (quiet < most && !fires(q, tick)) {
-                if (q.frames > 0) {
-                    tick += 1.0 / q.frames;
-                }
+                tick += inv;
                 quiet++;
             }
             most = quiet;
         }
         n = most;
-        for (uint32_t j = 1; j < n; j++) {
+        if (n > 1) {
             for (uint32_t port = 0; port < PORTS; port++) {
-                if (sequences_[port].playing || sequences_[port].holding) {
-                    sequence_frame(port);
+                Sequence &q = sequences_[port];
+
+                if ((q.playing || q.holding) && q.frames > 0) {
+                    q.tick += static_cast<double>(n - 1) / q.frames;
                 }
             }
         }
@@ -1917,16 +2101,18 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
                         active_voice_count_ - i);
             }
         }
-        for (uint32_t k = 0; k < n; k++) {
-            for (Stream &s : streams_) {
-                if (s.playing) {
-                    stream_frame(s, left[k], right[k]);
-                }
+        for (Stream &s : streams_) {
+            if (s.playing) {
+                stream_block(s, left, right, n);
             }
+        }
+        const float master_scale = MASTER * 32768.0F;
+
+        for (uint32_t k = 0; k < n; k++) {
             out[2 * (f + k)] = static_cast<int16_t>(
-                clamp16(static_cast<int32_t>(left[k] * MASTER * 32768.0F)));
+                clamp16(static_cast<int32_t>(left[k] * master_scale)));
             out[2 * (f + k) + 1] = static_cast<int16_t>(
-                clamp16(static_cast<int32_t>(right[k] * MASTER * 32768.0F)));
+                clamp16(static_cast<int32_t>(right[k] * master_scale)));
         }
         sa3ds_mix_frames += n;
         f += n;

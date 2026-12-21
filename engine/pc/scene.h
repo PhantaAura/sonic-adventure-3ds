@@ -118,6 +118,14 @@ inline uint64_t blend_order_key(float z, uint32_t at, bool screen)
     uint32_t bits;
 
     memcpy(&bits, &zero_folded, sizeof bits);
+#ifdef SA_3DS
+    /* Group triangles within ~0.2% relative depth (14 mantissa bits, e.g.
+     * ~0.1 units at z=50) so same-draw blended triangles stay contiguous in
+     * draw order instead of interleaving into 1-triangle batches. */
+    if (!screen) {
+        bits &= ~0x3fffU;
+    }
+#endif
     /* the floats' order as unsigned numbers, then turned: the greater z the
      * lesser number */
     uint32_t ascending = bits & 0x80000000U ? ~bits : bits | 0x80000000U;
@@ -144,11 +152,7 @@ public:
     void palettes(const uint32_t *words);
     /* words whose key a host knows, as palettes_key gave it for the same
      * words before, so no hash goes over them again */
-    void palettes(const uint32_t *words, uint64_t key)
-    {
-        palettes_ = words;
-        palettes_key_ = key;
-    }
+    void palettes(const uint32_t *words, uint64_t key);
     uint64_t palettes_key() const { return palettes_key_; }
     /* keep each picture's placed draws, and give a draw that matches one of
      * the last picture's in all it reads that one's corners again, rather
@@ -178,6 +182,14 @@ public:
     /* put the blend list after the opaque, as the PowerVR does, in the order
      * open()'s blend asks */
     void finish();
+#ifdef SA_3DS
+    /* Sort blend_keys_ without copying blend_list_ into vertices_; the 3DS
+     * backend reads blend_list() in blend_keys() order directly into linear
+     * corner memory in one pass. */
+    void finish_sort_only();
+    const std::vector<BlendTriangle> &blend_list() const { return blend_list_; }
+    const std::vector<uint64_t> &blend_keys() const { return blend_keys_; }
+#endif
     void uniform(PictureUniform &out) const;
 
     const std::vector<Vertex> &vertices() const { return vertices_; }
@@ -269,7 +281,7 @@ private:
      * occupying the tail of resident_host_->size. Never owns shader uniforms,
      * textures, or material state. */
     static constexpr uint32_t RESIDENT_CACHE_SLOTS = 512;
-    static constexpr uint32_t RESIDENT_CACHE_PAGES = 256;
+    static constexpr uint32_t RESIDENT_CACHE_PAGES = 512;
     static constexpr uint32_t RESIDENT_CACHE_PAGE = 64;
     static constexpr uint32_t RESIDENT_CACHE_CORNERS =
         RESIDENT_CACHE_PAGES * RESIDENT_CACHE_PAGE;
@@ -309,6 +321,7 @@ private:
     };
     const ResidentHost *resident_host_ = nullptr;
     bool baking_ = false;
+    bool skip_opaque_ = false;
     std::unordered_map<uint64_t, ResidentEntry> residents_;
     std::vector<ResidentWorld> resident_worlds_;
     uint64_t resident_at_ = 0; /* the ring's next corner, ever rising */
@@ -334,8 +347,15 @@ private:
     sa_picture picture_{};
     std::vector<Lens> lenses_; /* the picture's own, then those given */
     uint32_t home_ = 0;
+    float last_view_z_[4]{};
+    bool same_view_z_ = false;
     sa_fog fog_{};
     const uint32_t *palettes_ = nullptr;
+#ifdef SA_3DS
+    const uint32_t *palettes_lut_src_ = nullptr;
+    uint64_t palettes_lut_key_ = 0;
+    uint32_t palettes_rgba_[8 * 256]{};
+#endif
     uint32_t triangle_count_ = 0;
     std::vector<Vertex> vertices_;
     std::vector<Batch> batches_;
@@ -345,9 +365,11 @@ private:
      * themselves moved some 130 bytes each, many times over, and took a 3DS
      * a third of its drawing */
     std::vector<uint64_t> blend_keys_;
+    std::vector<uint64_t> blend_scratch_;
     /* a draw's points as placed() places and lights them. these keep their
      * room from draw to draw */
     std::vector<float> world_;
+    std::vector<float> point_z_;
     std::vector<uint32_t> base_;
     std::vector<uint32_t> offset_;
     std::vector<float> env_;

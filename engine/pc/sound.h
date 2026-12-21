@@ -235,6 +235,8 @@ private:
 #ifdef SA_3DS
     void voice_block(Voice &voice, float *__restrict left, float *__restrict right,
                      uint32_t count);
+    void stream_block(Stream &stream, float *__restrict left, float *__restrict right,
+                      uint32_t count);
     void render_blocks(int16_t *out, uint32_t frames);
 #endif
     void stream_frame(Stream &stream, float &left, float &right);
