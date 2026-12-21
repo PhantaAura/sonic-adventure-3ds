@@ -1433,16 +1433,23 @@ bool Sound::stream_decode(Stream &s)
             return false;
         }
         int32_t gain = static_cast<int32_t>(big16(code_at) & 0x1fff) + 1;
+        const int32_t k0 = s.k0, k1 = s.k1;
+        int16_t *__restrict out_blk = s.block[ch];
 
-        for (uint32_t i = 0; i < ADX_CODES; i++) {
-            int8_t byte = static_cast<int8_t>(code_at[2 + i / 2]);
-            int32_t code = i & 1 ? ADX_STEP[byte & 15] : byte >> 4;
-            int32_t x =
-                clamp16(gain * code + ((s.k0 * newer + s.k1 * older) >> 12));
+        for (uint32_t i = 0; i < ADX_CODES / 2; i++) {
+            int8_t byte = static_cast<int8_t>(code_at[2 + i]);
+            int32_t c0 = byte >> 4;
+            int32_t x0 = clamp16(gain * c0 + ((k0 * newer + k1 * older) >> 12));
 
-            s.block[ch][i] = static_cast<int16_t>(x);
+            out_blk[2 * i] = static_cast<int16_t>(x0);
             older = newer;
-            newer = x;
+            newer = x0;
+            int32_t c1 = ADX_STEP[byte & 15];
+            int32_t x1 = clamp16(gain * c1 + ((k0 * newer + k1 * older) >> 12));
+
+            out_blk[2 * i + 1] = static_cast<int16_t>(x1);
+            older = newer;
+            newer = x1;
         }
         s.history[ch][0] = newer;
         s.history[ch][1] = older;
@@ -1763,6 +1770,7 @@ void Sound::pcm_cache_clear()
         free(e.pcm);
         e = PcmCacheEntry{};
     }
+    pcm_cache_bytes_ = 0;
     pcm_cache_clock_ = 0;
 }
 
@@ -1772,6 +1780,7 @@ void Sound::pcm_cache_invalidate(uint32_t addr, uint32_t bytes)
 
     for (PcmCacheEntry &e : pcm_cache_) {
         if (e.pcm != nullptr && e.start < end && e.start + e.byte_len > addr) {
+            pcm_cache_bytes_ -= e.pcm_bytes;
             free(e.pcm);
             e = PcmCacheEntry{};
         }
@@ -1804,7 +1813,26 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
             victim = &e;
         }
     }
-    auto *pcm = static_cast<int16_t *>(malloc((v.loop_end + 1) * sizeof(int16_t)));
+    const uint32_t need_bytes = (v.loop_end + 1) * sizeof(int16_t);
+
+    /* Evict oldest entries until total cached PCM stays under 1 MB. */
+    while (pcm_cache_bytes_ + need_bytes > PCM_CACHE_MAX_BYTES) {
+        PcmCacheEntry *oldest = nullptr;
+
+        for (PcmCacheEntry &e : pcm_cache_) {
+            if (e.pcm != nullptr && (oldest == nullptr || e.used < oldest->used)) {
+                oldest = &e;
+            }
+        }
+        if (oldest == nullptr) {
+            break;
+        }
+        pcm_cache_bytes_ -= oldest->pcm_bytes;
+        free(oldest->pcm);
+        *oldest = PcmCacheEntry{};
+        victim = oldest;
+    }
+    auto *pcm = static_cast<int16_t *>(malloc(need_bytes));
 
     if (pcm == nullptr) {
         return nullptr;
@@ -1819,13 +1847,18 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
         pcm[n] = static_cast<int16_t>(val);
     }
     pcm[v.loop_end] = pcm[v.loop_start];
-    free(victim->pcm);
+    if (victim->pcm != nullptr) {
+        pcm_cache_bytes_ -= victim->pcm_bytes;
+        free(victim->pcm);
+    }
     victim->start = v.start;
     victim->loop_start = v.loop_start;
     victim->loop_end = v.loop_end;
     victim->byte_len = byte_len;
+    victim->pcm_bytes = need_bytes;
     victim->used = pcm_cache_clock_;
     victim->pcm = pcm;
+    pcm_cache_bytes_ += need_bytes;
     return pcm;
 }
 
@@ -1867,47 +1900,99 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
         ((phase == PHASE_DECAY2 && v.decay2 == 0.0) ||
          (phase == PHASE_DECAY1 && v.decay1 == 0.0 && level < static_cast<float>(v.decay_level)));
 
-    /* Ultra-fast path for steady looping ADPCM voices: decode waveform once
-     * into PCM16 cache and run 32-bit 16.16 fixed-point with inline wrap. */
-    if (steady_env && v.loops && v.format == FORMAT_ADPCM) {
+    /* Ultra-fast 32-bit 17.15 fixed-point path for ALL steady looping voices
+     * (cached ADPCM up to 98304 samples, plus native PCM16 and PCM8 up to
+     * 131071 samples) with inline loop wrap and zero 64-bit arithmetic. */
+    if (steady_env && v.loops && v.loop_end > v.loop_start && v.loop_end < 131071U) {
         if (level >= LEVELS - 1 && phase != PHASE_ATTACK) {
             v.on = false;
             return;
         }
-        const int16_t *__restrict pcm = pcm_cache_get(v);
+        const int16_t *__restrict pcm =
+            v.format == FORMAT_ADPCM ? pcm_cache_get(v) : nullptr;
+        const bool fast_pcm16 = (v.format == FORMAT_PCM16 && (v.start & 1U) == 0);
+        const bool fast_pcm8 = (v.format == FORMAT_PCM8);
 
-        if (pcm != nullptr) {
+        if (pcm != nullptr || fast_pcm16 || fast_pcm8) {
             const float scale = v.gain * envelope_gain(level) * (MASTER * GAIN_SCALE);
             const int32_t gl_q = clamp_gain_q15(scale * v.direct_left);
             const int32_t gr_q = clamp_gain_q15(scale * v.direct_right);
-            const uint32_t loop_end_fp = v.loop_end << 16;
-            const uint32_t loop_len_fp = (v.loop_end - v.loop_start) << 16;
-            uint32_t pos = static_cast<uint32_t>(v.position * 65536.0);
-            const uint32_t adv = static_cast<uint32_t>(advance * 65536.0 + 0.5);
+            const uint32_t loop_end_fp = v.loop_end << 15;
+            const uint32_t loop_len_fp = (v.loop_end - v.loop_start) << 15;
+            uint32_t pos = static_cast<uint32_t>(v.position * 32768.0);
+            const uint32_t adv = static_cast<uint32_t>(advance * 32768.0 + 0.5);
 
             if (gl_q != 0 || gr_q != 0) {
-                for (uint32_t k = 0; k < count; k++) {
-                    if (pos >= loop_end_fp) {
-                        pos -= loop_len_fp;
-                        while (pos >= loop_end_fp) {
+                if (pcm != nullptr) {
+                    for (uint32_t k = 0; k < count; k++) {
+                        if (pos >= loop_end_fp) {
                             pos -= loop_len_fp;
+                            while (pos >= loop_end_fp) {
+                                pos -= loop_len_fp;
+                            }
                         }
-                    }
-                    uint32_t at = pos >> 16;
-                    int32_t frac = static_cast<int32_t>((pos & 0xffffU) >> 1);
-                    int32_t a = pcm[at];
-                    int32_t x = a + (((pcm[at + 1] - a) * frac) >> 15);
+                        uint32_t at = pos >> 15;
+                        int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                        int32_t a = pcm[at];
+                        int32_t x = a + (((pcm[at + 1] - a) * frac) >> 15);
 
-                    left[k] += (x * gl_q) >> ACC_SHIFT;
-                    right[k] += (x * gr_q) >> ACC_SHIFT;
-                    pos += adv;
+                        left[k] += (x * gl_q) >> ACC_SHIFT;
+                        right[k] += (x * gr_q) >> ACC_SHIFT;
+                        pos += adv;
+                    }
+                } else if (fast_pcm16) {
+                    const auto *__restrict p16 =
+                        reinterpret_cast<const int16_t *>(memory_ + v.start);
+                    const uint32_t llast = v.loop_end - 1;
+                    const int32_t wrap_b = p16[v.loop_start];
+
+                    for (uint32_t k = 0; k < count; k++) {
+                        if (pos >= loop_end_fp) {
+                            pos -= loop_len_fp;
+                            while (pos >= loop_end_fp) {
+                                pos -= loop_len_fp;
+                            }
+                        }
+                        uint32_t at = pos >> 15;
+                        int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                        int32_t a = p16[at];
+                        int32_t b = at < llast ? p16[at + 1] : wrap_b;
+                        int32_t x = a + (((b - a) * frac) >> 15);
+
+                        left[k] += (x * gl_q) >> ACC_SHIFT;
+                        right[k] += (x * gr_q) >> ACC_SHIFT;
+                        pos += adv;
+                    }
+                } else {
+                    const auto *__restrict p8 =
+                        reinterpret_cast<const int8_t *>(memory_ + v.start);
+                    const uint32_t llast = v.loop_end - 1;
+                    const int32_t wrap_b = static_cast<int32_t>(p8[v.loop_start]) * 256;
+
+                    for (uint32_t k = 0; k < count; k++) {
+                        if (pos >= loop_end_fp) {
+                            pos -= loop_len_fp;
+                            while (pos >= loop_end_fp) {
+                                pos -= loop_len_fp;
+                            }
+                        }
+                        uint32_t at = pos >> 15;
+                        int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                        int32_t a = static_cast<int32_t>(p8[at]) * 256;
+                        int32_t b = at < llast ? static_cast<int32_t>(p8[at + 1]) * 256 : wrap_b;
+                        int32_t x = a + (((b - a) * frac) >> 15);
+
+                        left[k] += (x * gl_q) >> ACC_SHIFT;
+                        right[k] += (x * gr_q) >> ACC_SHIFT;
+                        pos += adv;
+                    }
                 }
             } else {
                 uint64_t next_pos = static_cast<uint64_t>(pos) + static_cast<uint64_t>(adv) * count;
 
                 if (next_pos >= loop_end_fp) {
                     uint64_t past = next_pos - loop_end_fp;
-                    pos = (v.loop_start << 16) + static_cast<uint32_t>(past % loop_len_fp);
+                    pos = (v.loop_start << 15) + static_cast<uint32_t>(past % loop_len_fp);
                 } else {
                     pos = static_cast<uint32_t>(next_pos);
                 }
@@ -1918,9 +2003,9 @@ void Sound::voice_block(Voice &v, int32_t *__restrict left, int32_t *__restrict 
                     pos -= loop_len_fp;
                 }
             }
-            v.position = static_cast<double>(pos) * (1.0 / 65536.0);
+            v.position = static_cast<double>(pos) * (1.0 / 32768.0);
             /* Keep ADPCM decoder consistent if voice ever switches to voice_frame. */
-            if (v.decoded > 0) {
+            if (v.format == FORMAT_ADPCM && v.decoded > 0) {
                 v.decoded = 0;
                 v.value = 0;
                 v.quant = ADPCM_LEAST;

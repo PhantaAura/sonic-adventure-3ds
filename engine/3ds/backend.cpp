@@ -696,9 +696,17 @@ bool resident_rows(const Backend &b, const float *w, const float *l, float *out,
     out[17] = l[1] * inv_scale;
     out[18] = l[2] * inv_scale;
     out[19] = (7.5F - l[3]) * 0.125F;
-    for (int i = 0; i < 20; i += 4) {
-        if (!sendable(out[i], out[i + 1], out[i + 2]) || !sendable(out[i + 3], 0.0F, 0.0F)) {
-            return false;
+    {
+        /* IEEE-754 finite & |x| < 2^24 check across all 20 words without VFP
+         * compare/branch overhead: exponent bits < 0x4b800000U rejects NaN,
+         * Inf, and any |x| >= 0x1p24F in one check. */
+        uint32_t words[20];
+
+        memcpy(words, out, sizeof words);
+        for (int i = 0; i < 20; i++) {
+            if ((words[i] & 0x7f800000U) >= 0x4b800000U) {
+                return false;
+            }
         }
     }
     if (!need_env) {
@@ -751,6 +759,21 @@ void send_resident_uniforms(const Backend &b, const float *made, bool send_env)
             GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
             return;
         }
+    }
+    if (!send_env && b.lit_light == b.lit_place + 4 && gpuCmdBufOffset + 24 <= gpuCmdBufSize) {
+        const auto *w = reinterpret_cast<const uint32_t *>(rows);
+        uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
+
+        dst[0] = 0x80000000U | (u32)b.lit_place;
+        dst[1] = GPUCMD_HEADER(0, 15, GPUREG_VSH_FLOATUNIFORM_CONFIG);
+        dst[2] = w[0];
+        dst[3] = GPUCMD_HEADER(0, 15, GPUREG_VSH_FLOATUNIFORM_DATA) | (19U << 20);
+        for (int i = 1; i < 20; i++) {
+            dst[3 + i] = w[i];
+        }
+        dst[23] = 0;
+        gpuCmdBufOffset += 24;
+        return;
     }
     if (b.lit_light == b.lit_place + 4) {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
@@ -2403,6 +2426,7 @@ void render(Backend &b)
      * straight into b.corners in one pass without intermediate vertices_ copy. */
     static std::vector<pc::Batch> blend_batches;
     const auto &blends = b.scene.blend_list();
+    const auto &bverts = b.scene.blend_verts();
     const auto &bstates = b.scene.blend_states();
     const auto &bkeys = b.scene.blend_keys();
 
@@ -2412,6 +2436,7 @@ void render(Backend &b)
         const float cx = b.camera[0], cy = b.camera[1], cz = b.camera[2];
         const float hud_scale = sa3ds_hud_scale / 100.0F;
         const pc::BlendTriangle *bl = blends.data();
+        const pc::BlendVerts *bv = bverts.data();
         const pc::State *bs = bstates.data();
         const uint64_t *bk = bkeys.data();
         const size_t bn = bkeys.size();
@@ -2422,9 +2447,12 @@ void render(Backend &b)
 
         for (size_t bi = 0; bi < bn; bi++) {
             if (bi + 2 < bn) {
-                __builtin_prefetch(&bl[static_cast<uint32_t>(bk[bi + 2]) & 0x7fffffffU], 0, 0);
+                const uint32_t next_pidx =
+                    bl[static_cast<uint32_t>(bk[bi + 2]) & 0x7fffffffU].pool_idx;
+                __builtin_prefetch(&bv[next_pidx], 0, 0);
             }
             const pc::BlendTriangle &t = bl[static_cast<uint32_t>(bk[bi]) & 0x7fffffffU];
+            const pc::Vertex *tc = bv[t.pool_idx].corners;
             const uint16_t sidx = t.state_idx;
 
             if (sidx != cached_sidx) {
@@ -2443,7 +2471,7 @@ void render(Backend &b)
 
             if ((cached_flags & pc::BATCH_SCREEN) == 0) {
                 for (int k = 0; k < 3; k++) {
-                    const pc::Vertex &v = t.corners[k];
+                    const pc::Vertex &v = tc[k];
 
                     to[k].at[0] = v.at[0] - cx;
                     to[k].at[1] = v.at[1] - cy;
@@ -2487,22 +2515,22 @@ void render(Backend &b)
                             (cached_flags & pc::BATCH_SPRITE_2D);
 
             if (to_under) {
-                float x = (t.corners[0].at[0] + t.corners[1].at[0] + t.corners[2].at[0]) / 3.0F;
-                float y = (t.corners[0].at[1] + t.corners[1].at[1] + t.corners[2].at[1]) / 3.0F;
+                float x = (tc[0].at[0] + tc[1].at[0] + tc[2].at[0]) / 3.0F;
+                float y = (tc[0].at[1] + tc[1].at[1] + tc[2].at[1]) / 3.0F;
 
                 for (int k = 0; k < 3; k++) {
-                    place_bottom(t.corners[k], x > 320.0F, y > 240.0F, to[k]);
+                    place_bottom(tc[k], x > 320.0F, y > 240.0F, to[k]);
                 }
                 guard(to, 3, screen_safe);
             } else {
                 if (play && (cached_flags & pc::BATCH_SPRITE_2D)) {
-                    float x = (t.corners[0].at[0] + t.corners[1].at[0] + t.corners[2].at[0]) / 3.0F;
-                    float y = (t.corners[0].at[1] + t.corners[1].at[1] + t.corners[2].at[1]) / 3.0F;
+                    float x = (tc[0].at[0] + tc[1].at[0] + tc[2].at[0]) / 3.0F;
+                    float y = (tc[0].at[1] + tc[1].at[1] + tc[2].at[1]) / 3.0F;
                     float ax = x < 640.0F / 3.0F ? 0.0F : x > 1280.0F / 3.0F ? 640.0F : 320.0F;
                     float ay = y < 480.0F / 3.0F ? 0.0F : y > 960.0F / 3.0F ? 480.0F : 240.0F;
 
                     for (int k = 0; k < 3; k++) {
-                        pc::Vertex v = t.corners[k];
+                        pc::Vertex v = tc[k];
 
                         v.at[0] = ax + (v.at[0] - ax) * hud_scale;
                         v.at[1] = ay + (v.at[1] - ay) * hud_scale;
@@ -2510,7 +2538,7 @@ void render(Backend &b)
                     }
                 } else {
                     for (int k = 0; k < 3; k++) {
-                        place(t.corners[k], true, u.view, b.lens, b.camera, to[k]);
+                        place(tc[k], true, u.view, b.lens, b.camera, to[k]);
                     }
                 }
                 bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;

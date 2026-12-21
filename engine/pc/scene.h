@@ -100,9 +100,19 @@ struct ResidentHost {
 /* a triangle of the blend list. draw_z is its draw's depth and own_z is its
  * own, for finish()'s sort. the sort puts screen triangles over the rest,
  * ordered by own_z */
+#ifdef SA_3DS
+struct BlendVerts {
+    Vertex corners[3];
+};
+
+struct BlendCenter {
+    float x, y, z;
+};
+#endif
+
 struct BlendTriangle {
 #ifdef SA_3DS
-    Vertex corners[3];
+    uint32_t pool_idx;
     float own_z;
     uint16_t state_idx;
     uint8_t screen;
@@ -196,6 +206,7 @@ public:
      * corner memory in one pass. */
     void finish_sort_only();
     const std::vector<BlendTriangle> &blend_list() const { return blend_list_; }
+    const std::vector<BlendVerts> &blend_verts() const { return blend_pool_verts_; }
     const std::vector<State> &blend_states() const { return blend_states_; }
     const std::vector<uint64_t> &blend_keys() const { return blend_keys_; }
 #endif
@@ -382,7 +393,22 @@ private:
     std::vector<BlendTriangle> blend_list_;
 #ifdef SA_3DS
     std::vector<State> blend_states_, last_blend_states_;
+    std::vector<BlendVerts> blend_pool_verts_;
+    std::vector<BlendCenter> blend_pool_centers_;
     uint16_t add_blend_state(const State &s);
+    uint32_t push_blend_verts(const Vertex v[3])
+    {
+        uint32_t idx = static_cast<uint32_t>(blend_pool_verts_.size());
+
+        blend_pool_verts_.push_back(BlendVerts{{v[0], v[1], v[2]}});
+        const float third = 1.0F / 3.0F;
+
+        blend_pool_centers_.push_back(BlendCenter{
+            (v[0].at[0] + v[1].at[0] + v[2].at[0]) * third,
+            (v[0].at[1] + v[1].at[1] + v[2].at[1]) * third,
+            (v[0].at[2] + v[1].at[2] + v[2].at[2]) * third});
+        return idx;
+    }
 #endif
     /* the blend list's order keys, one a triangle (blend_order_key):
      * finish sorts these as numbers, where a sort of the triangles
