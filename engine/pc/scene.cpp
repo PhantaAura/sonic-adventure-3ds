@@ -577,11 +577,14 @@ void Scene::begin(const sa_picture &picture)
     }
     resident_last_from_ = resident_used_from_;
     resident_used_from_ = UINT64_MAX;
+    cache_clock_++;
     /* forget entries the ring has passed over, now and then */
     if (resident_host_ != nullptr && residents_.size() > 4096) {
+        const uint32_t size = resident_ring_size_;
+
         for (auto at = residents_.begin(); at != residents_.end();) {
-            at = resident_at_ > at->second.at + resident_host_->size ? residents_.erase(at)
-                                                                      : std::next(at);
+            at = resident_at_ > at->second.at + size ? residents_.erase(at)
+                                                      : std::next(at);
         }
     }
 #endif
@@ -781,10 +784,253 @@ constexpr uint32_t RESIDENT_START_VERTICES = 1U << 15;
 void Scene::resident(const ResidentHost *host)
 {
     resident_host_ = host;
+    resident_ring_size_ = 0;
+    if (host != nullptr) {
+        resident_ring_size_ =
+            host->size >= 65536U ? host->size - RESIDENT_CACHE_CORNERS : host->size;
+    }
+    cache_clock_ = 0;
+    cache_next_ = 0;
+    memset(cache_owners_, 0, sizeof cache_owners_);
+    for (CacheItem &item : cache_items_) {
+        item = CacheItem{};
+    }
     start_vertices_ = host != nullptr ? RESIDENT_START_VERTICES : 0;
     std::vector<Vertex>().swap(vertices_);
     std::vector<Vertex>().swap(last_vertices_);
     vertices_.reserve(start_vertices_ != 0 ? start_vertices_ : START_VERTICES);
+}
+
+void Scene::cache_release(CacheItem &item)
+{
+    uint32_t pages = (item.count + RESIDENT_CACHE_PAGE - 1) / RESIDENT_CACHE_PAGE;
+
+    for (uint32_t i = 0; i < pages; i++) {
+        cache_owners_[item.page + i] = 0;
+    }
+    item.count = 0;
+}
+
+bool Scene::cache_acquire(CacheItem &item, uint32_t count)
+{
+    uint32_t pages = (count + RESIDENT_CACHE_PAGE - 1) / RESIDENT_CACHE_PAGE;
+    uint32_t at = cache_next_;
+    uint16_t slot_id = static_cast<uint16_t>((&item - cache_items_) + 1);
+
+    /* Never reuse a page referenced by the open or previous picture. */
+    for (uint32_t attempts = 0; attempts < 12; attempts++) {
+        if (at + pages > RESIDENT_CACHE_PAGES) {
+            at = 0;
+        }
+        uint32_t i = 0;
+
+        for (; i < pages; i++) {
+            uint16_t owner = cache_owners_[at + i];
+
+            if (owner != 0 && cache_clock_ - cache_items_[owner - 1].seen <= 1) {
+                break;
+            }
+        }
+        if (i < pages) {
+            at += i + 1;
+            continue;
+        }
+        for (i = 0; i < pages; i++) {
+            uint16_t owner = cache_owners_[at + i];
+
+            if (owner != 0) {
+                cache_release(cache_items_[owner - 1]);
+            }
+            cache_owners_[at + i] = slot_id;
+        }
+        cache_next_ = at + pages;
+        item.page = static_cast<uint16_t>(at);
+        return true;
+    }
+    return false;
+}
+
+/* Persistent paged cache for immutable opaque palette vertex attributes.
+ * On hit, emits batches directly from the pinned pages without calling
+ * placed(), hashing materials/textures, or touching vertex/normal arrays. */
+bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
+                            const sa_material *materials, const uint32_t *textures,
+                            const sa_shade &shade, const float light[3])
+{
+    if (resident_ring_size_ == resident_host_->size || mesh.serial == 0 ||
+        !mesh.bounded_points || mesh.normals == nullptr || mesh.meshsets == 0 ||
+        mesh.meshsets > 16 || mesh.triangles > 720 || shade.mode != SA_SHADE_PALETTE ||
+        resident_worlds_.size() >= UINT16_MAX) {
+        return false;
+    }
+    bool nearest = false;
+#ifdef __arm__
+    uint32_t control;
+
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
+    if ((control & (3U << 22)) != 0) {
+        return false;
+    }
+    nearest = true;
+#endif
+    const uint8_t *scan = mesh.sets;
+    uint32_t total = 0;
+
+    for (uint32_t set = 0; set < mesh.meshsets; set++) {
+        sa_meshset head;
+
+        memcpy(&head, scan, sizeof head);
+        if (head.material >= mesh.materials || head.corners == 0 ||
+            head.corners % 3 != 0 || head.corners > 2160U - total) {
+            return false;
+        }
+        uint32_t flags = materials[head.material].flags;
+
+        if (flags & (SA_MAT_BLEND | SA_MAT_ENV | SA_MAT_CONSTANT | SA_MAT_WHITE |
+                     SA_MAT_UNLIT)) {
+            return false;
+        }
+        total += head.corners;
+        scan += meshset_bytes(head);
+    }
+    if (total != mesh.triangles * 3) {
+        return false;
+    }
+    uint32_t index = static_cast<uint32_t>(mesh.serial) & (RESIDENT_CACHE_SLOTS - 1);
+    CacheItem &item = cache_items_[index];
+
+    if (item.serial != mesh.serial || item.count != total) {
+        if (item.count != 0) {
+            if (cache_clock_ - item.seen <= 1) {
+                return false;
+            }
+            cache_release(item);
+        }
+        /* Require repeat use before caching non-scene actors that may deform. */
+        if (item.serial != mesh.serial) {
+            item.serial = mesh.serial;
+            if ((d.instance & SA_INSTANCE_SCENE) == 0) {
+                return false;
+            }
+        }
+        if (!cache_acquire(item, total)) {
+            return false;
+        }
+        bake_lit_.resize(total);
+        uint32_t out_at = 0;
+        const uint8_t *at = mesh.sets;
+
+        for (uint32_t set = 0; set < mesh.meshsets; set++) {
+            sa_meshset head;
+
+            memcpy(&head, at, sizeof head);
+            const auto *corners =
+                reinterpret_cast<const uint16_t *>(at + sizeof head);
+            const float *uv =
+                head.flags & SA_MESHSET_UV
+                    ? reinterpret_cast<const float *>(at + meshset_uv_at(head))
+                    : nullptr;
+
+            at += meshset_bytes(head);
+            for (uint32_t i = 0; i < head.corners; i++) {
+                uint32_t p = corners[i];
+
+                if (p >= mesh.count) {
+                    cache_release(item);
+                    return false;
+                }
+                LitCorner &out = bake_lit_[out_at++];
+                const float *pos = &mesh.points[p * 3];
+                const float *n = &mesh.normals[p * 3];
+
+                memcpy(out.at, pos, sizeof out.at);
+                if (uv != nullptr) {
+                    out.uv[0] = uv[i * 2];
+                    out.uv[1] = uv[i * 2 + 1];
+                } else {
+                    out.uv[0] = 0.0F;
+                    out.uv[1] = 0.0F;
+                }
+                for (int k = 0; k < 3; k++) {
+                    if (!(fabsf(n[k]) < 1.999F)) {
+                        cache_release(item);
+                        return false;
+                    }
+                    out.normal[k] = static_cast<int16_t>(
+                        nearest_int(n[k] * LIT_NORMAL_SCALE, nearest));
+                }
+                out.normal[3] = 0;
+            }
+        }
+        uint32_t slot = resident_ring_size_ + item.page * RESIDENT_CACHE_PAGE;
+
+        if (!resident_host_->upload(resident_host_->context, slot, bake_lit_.data(),
+                                    total)) {
+            cache_release(item);
+            return false;
+        }
+        item.count = static_cast<uint16_t>(total);
+        resident_uploaded_ += total;
+    }
+    item.seen = cache_clock_;
+    ResidentWorld world;
+
+    memcpy(world.m, d.object_to_world, sizeof world.m);
+    memcpy(world.light, light, 3 * sizeof(float));
+    world.light[3] = static_cast<float>(shade.palette & 7);
+    resident_worlds_.push_back(world);
+    uint16_t world_index = static_cast<uint16_t>(resident_worlds_.size() - 1);
+    uint32_t cursor = resident_ring_size_ + item.page * RESIDENT_CACHE_PAGE;
+    uint32_t fog_bits = static_cast<uint32_t>(shade.fog & 3) << BATCH_FOG_SHIFT;
+    uint8_t depth_write = shade.flags & SA_SHADE_NO_DEPTH_WRITE ? 0 : 1;
+    bool bounded_world = mesh.bounded_points;
+
+    for (int i = 0; i < 12 && bounded_world; i++) {
+        bounded_world = fabsf(d.object_to_world[i]) <= (i % 4 == 3 ? 0x1p22F : 0x1p4F);
+    }
+    const uint8_t *at = mesh.sets;
+
+    for (uint32_t set = 0; set < mesh.meshsets; set++) {
+        sa_meshset head;
+
+        memcpy(&head, at, sizeof head);
+        at += meshset_bytes(head);
+        const sa_material &mat = materials[head.material];
+        uint32_t tex = (mat.flags & SA_MAT_TEXTURE) != 0 ? textures[head.material] : 0;
+        Batch out;
+
+        out.state.flags = BATCH_OPAQUE | BATCH_RESIDENT |
+                          (bounded_world ? BATCH_BOUNDED_WORLD : 0) |
+                          (tex != 0 ? BATCH_TEXTURE : 0) |
+                          (mat.flags & SA_MAT_DECAL ? BATCH_DECAL : 0) |
+                          (mat.flags & SA_MAT_OFFSET ? BATCH_OFFSET : 0) |
+                          (mesh.bounded_uv ? BATCH_BOUNDED_UV : 0) | fog_bits;
+        out.state.texture = tex;
+        out.state.sample = sample_of(mat.filter, mat.mip_bias) |
+                           (mat.flags & SA_MAT_CLAMP_U ? SAMPLE_CLAMP_U : 0) |
+                           (mat.flags & SA_MAT_CLAMP_V ? SAMPLE_CLAMP_V : 0) |
+                           (mat.flags & SA_MAT_FLIP_U ? SAMPLE_FLIP_U : 0) |
+                           (mat.flags & SA_MAT_FLIP_V ? SAMPLE_FLIP_V : 0);
+        out.state.blend = 0;
+        out.state.src = static_cast<uint8_t>(SA_BLEND_ONE);
+        out.state.dst = static_cast<uint8_t>(SA_BLEND_ZERO);
+        out.state.depth = shade.depth;
+        out.state.depth_write = depth_write;
+        out.state.cull = mat.flags & SA_MAT_CULL ? 1 : 0;
+        out.state.reserved = world_index;
+        out.first = cursor;
+        out.count = head.corners;
+        cursor += head.corners;
+        if (!batches_.empty() &&
+            memcmp(&batches_.back().state, &out.state, sizeof out.state) == 0 &&
+            batches_.back().first + batches_.back().count == out.first) {
+            batches_.back().count += out.count;
+        } else {
+            batches_.push_back(out);
+        }
+    }
+    resident_draws_++;
+    return true;
 }
 
 /* an opaque palette draw's corners from the resident area: on a miss they
@@ -797,6 +1043,9 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
                           const sa_material *materials, const uint32_t *textures,
                           const sa_shade &shade, const float light[3])
 {
+    if (resident_cached(d, mesh, materials, textures, shade, light)) {
+        return true;
+    }
     const uint8_t *scan = mesh.sets;
 
     for (uint32_t set = 0; set < mesh.meshsets; set++) {
@@ -835,7 +1084,7 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
     key.meshsets = mesh.meshsets;
     memcpy(key.shade, &shade.ambient, sizeof key.shade);
     uint64_t id = hash_bytes(0xcbf29ce484222325ULL, &key, sizeof key);
-    const uint32_t size = resident_host_->size;
+    const uint32_t size = resident_ring_size_;
     auto found = residents_.find(id);
     ResidentEntry *entry = nullptr;
     /* an entry past three quarters of the ring's age goes again at its
@@ -954,7 +1203,7 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
     }
 drawn:
     ResidentWorld world;
-    uint32_t slot = static_cast<uint32_t>(entry->at % size);
+    uint32_t slot = static_cast<uint32_t>(entry->at % resident_ring_size_);
 
     memcpy(world.m, d.object_to_world, sizeof world.m);
     memcpy(world.light, light, 3 * sizeof(float));

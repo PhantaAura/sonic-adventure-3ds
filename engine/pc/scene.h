@@ -265,6 +265,25 @@ private:
     bool resident_draw(const sa_draw &d, const MeshView &mesh,
                        const sa_material *materials, const uint32_t *textures,
                        const sa_shade &shade, const float light[3]);
+    /* Paged persistent cache for immutable opaque palette vertex attributes,
+     * occupying the tail of resident_host_->size. Never owns shader uniforms,
+     * textures, or material state. */
+    static constexpr uint32_t RESIDENT_CACHE_SLOTS = 512;
+    static constexpr uint32_t RESIDENT_CACHE_PAGES = 256;
+    static constexpr uint32_t RESIDENT_CACHE_PAGE = 64;
+    static constexpr uint32_t RESIDENT_CACHE_CORNERS =
+        RESIDENT_CACHE_PAGES * RESIDENT_CACHE_PAGE;
+    struct CacheItem {
+        uint64_t serial = 0;
+        uint32_t seen = 0;
+        uint16_t page = 0;
+        uint16_t count = 0;
+    };
+    bool cache_acquire(CacheItem &item, uint32_t count);
+    void cache_release(CacheItem &item);
+    bool resident_cached(const sa_draw &d, const MeshView &mesh,
+                         const sa_material *materials, const uint32_t *textures,
+                         const sa_shade &shade, const float light[3]);
     /* all a resident draw's corners read: its mesh, tint, materials,
      * textures and shade. its light and palettes go to the shader with each
      * draw, so light and palettes stay 0 */
@@ -304,6 +323,11 @@ private:
     std::vector<uint32_t> bake_points_; /* each baked corner's point */
     std::vector<LitCorner> bake_lit_;
     std::vector<Batch> bake_batches_;
+    uint32_t resident_ring_size_ = 0;
+    uint32_t cache_clock_ = 0;
+    uint32_t cache_next_ = 0;
+    uint16_t cache_owners_[RESIDENT_CACHE_PAGES]{};
+    CacheItem cache_items_[RESIDENT_CACHE_SLOTS]{};
     uint64_t resident_draws_ = 0, resident_uploaded_ = 0, resident_refused_ = 0;
 #endif
     uint32_t blend_ = SA_PC_BLEND_PIXEL;
