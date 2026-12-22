@@ -65,6 +65,9 @@ constexpr uint32_t BATCH_ENV = 16384;
 /* the 3DS's: a resident batch under SA_MAT_WHITE whose point color is white
  * (lit shader's primary color) instead of the palette texture */
 constexpr uint32_t BATCH_WHITE = 32768;
+/* the 3DS's: an opaque Z-buffered batch whose binary (0/255) texture alpha is
+ * tested in hardware instead of CPU blend-sorted */
+constexpr uint32_t BATCH_CUTOUT = 65536;
 
 /* how a batch samples its texture. the low two bits hold an SA_FILTER_
  * value. SAMPLE_ADJUST holds the mipmap's D adjust as a material's mip_bias

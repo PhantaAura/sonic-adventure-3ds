@@ -268,6 +268,7 @@ struct Backend {
     /* textures by index - 1, and the indices free for reuse. a texture
      * released goes once the GPU's last picture is drawn */
     std::vector<Texture> textures;
+    std::vector<uint8_t> texture_alphas;
     std::vector<uint32_t> free_textures;
     std::vector<uint32_t> dying_textures;
     pc::Scene scene;
@@ -403,17 +404,91 @@ bool pvr_file(const void *data, uint32_t size, pc::Image &image)
 }
 
 /* a texture's place among the backend's */
-uint32_t keep_texture(Backend &b, const Texture &made)
+uint32_t keep_texture(Backend &b, const Texture &made, uint8_t alpha_kind)
 {
     if (!b.free_textures.empty()) {
         uint32_t index = b.free_textures.back();
 
         b.free_textures.pop_back();
         b.textures[index - 1] = made;
+        b.texture_alphas[index - 1] = alpha_kind;
+        b.scene.texture_alphas(b.texture_alphas.data(), b.texture_alphas.size());
         return index;
     }
     b.textures.push_back(made);
+    b.texture_alphas.push_back(alpha_kind);
+    b.scene.texture_alphas(b.texture_alphas.data(), b.texture_alphas.size());
     return (uint32_t)b.textures.size();
+}
+
+static bool dma_upload_vram(const uint8_t *src, uint8_t *dst, uint32_t bytes)
+{
+    uint32_t chunk = std::min<uint32_t>(bytes, 16384U);
+    void *stage = nullptr;
+
+    while (chunk >= 1024U) {
+        stage = linearAlloc(chunk);
+        if (stage != nullptr) {
+            break;
+        }
+        chunk >>= 1;
+    }
+    if (stage == nullptr && bytes < 1024U) {
+        stage = linearAlloc(bytes);
+        chunk = bytes;
+    }
+    if (stage == nullptr) {
+        return false;
+    }
+    for (uint32_t off = 0; off < bytes; off += chunk) {
+        uint32_t n = std::min(chunk, bytes - off);
+
+        memcpy(stage, src + off, n);
+        GSPGPU_FlushDataCache(stage, n);
+        GX_RequestDma(static_cast<u32 *>(stage), reinterpret_cast<u32 *>(dst + off), n);
+        gspWaitForDMA();
+    }
+    linearFree(stage);
+    return true;
+}
+
+static uint8_t classify_etc1a4_alpha(const uint8_t *texels, uint32_t bytes)
+{
+    bool opaque = true;
+    bool binary = true;
+
+    for (uint32_t off = 0; off + 16 <= bytes; off += 16) {
+        for (uint32_t k = 0; k < 8; k++) {
+            uint8_t b = texels[off + k];
+
+            if (b != 0xFF) {
+                opaque = false;
+                uint8_t lo = b & 0x0F;
+                uint8_t hi = b >> 4;
+
+                if ((lo != 0x0 && lo != 0xF) || (hi != 0x0 && hi != 0xF)) {
+                    return pc::Scene::TEX_ALPHA_TRANSLUCENT;
+                }
+            }
+        }
+    }
+    return opaque ? pc::Scene::TEX_ALPHA_OPAQUE
+         : binary ? pc::Scene::TEX_ALPHA_CUTOUT
+                  : pc::Scene::TEX_ALPHA_TRANSLUCENT;
+}
+
+static uint8_t format_alpha_kind(uint32_t format, const uint8_t *texels, uint32_t bytes)
+{
+    if (format == TEXELS_RGB565 || format == TEXELS_ETC1) {
+        return pc::Scene::TEX_ALPHA_OPAQUE;
+    }
+    if (format == TEXELS_RGBA5551) {
+        return pc::Scene::TEX_ALPHA_CUTOUT;
+    }
+    if (format == TEXELS_ETC1A4) {
+        return classify_etc1a4_alpha(texels, bytes);
+    }
+    return pc::Scene::TEX_ALPHA_TRANSLUCENT;
 }
 
 /* image as a texture of the GPU's, as texels.h makes one: a power of two on
@@ -437,16 +512,56 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
         uint32_t bytes = w * h * 2U;
         uint16_t *stage = static_cast<uint16_t *>(linearAlloc(bytes));
 
-        if (stage == nullptr) {
-            C3D_TexDelete(&made.tex);
-            return false;
+        if (stage != nullptr) {
+            texels_make16(image.rgba.data(), image.width, image.height, format,
+                          stage, w, h, columns);
+            GSPGPU_FlushDataCache(stage, bytes);
+            GX_RequestDma(reinterpret_cast<u32 *>(stage), static_cast<u32 *>(made.tex.data), bytes);
+            gspWaitForDMA();
+            linearFree(stage);
+        } else {
+            /* Linear RAM too fragmented for a full staging buffer: convert and
+             * upload in 8-row Morton tile strips (at most 16 KB for 1024-wide). */
+            static const TexelsMorton morton;
+            uint32_t strip_bytes = w * 8U * 2U;
+            uint16_t *strip = static_cast<uint16_t *>(linearAlloc(strip_bytes));
+
+            if (strip == nullptr) {
+                C3D_TexDelete(&made.tex);
+                return false;
+            }
+            for (uint32_t x = 0; x < w; x++) {
+                columns[x] = image.width == w ? x : x * image.width / w;
+            }
+            for (uint32_t gy_base = 0; gy_base < h; gy_base += 8) {
+                for (uint32_t ly = 0; ly < 8; ly++) {
+                    uint32_t gy = gy_base + ly;
+                    uint32_t y = h - 1 - gy;
+                    const uint8_t *line = &image.rgba[(size_t)(image.height == h ? y : y * image.height / h) * image.width * 4];
+                    const uint8_t *place = &morton.at[ly * 8];
+
+                    for (uint32_t x = 0; x < w; x++) {
+                        const uint8_t *p = &line[columns[x] * 4];
+                        uint16_t v;
+
+                        if (format == TEXELS_RGB565) {
+                            v = (uint16_t)((p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3);
+                        } else if (format == TEXELS_RGBA5551) {
+                            v = (uint16_t)((p[0] >> 3) << 11 | (p[1] >> 3) << 6 | (p[2] >> 3) << 1 | (p[3] >> 7));
+                        } else {
+                            v = (uint16_t)((p[0] >> 4) << 12 | (p[1] >> 4) << 8 | (p[2] >> 4) << 4 | p[3] >> 4);
+                        }
+                        strip[(x >> 3) * 64 + place[x & 7]] = v;
+                    }
+                }
+                GSPGPU_FlushDataCache(strip, strip_bytes);
+                GX_RequestDma(reinterpret_cast<u32 *>(strip),
+                              reinterpret_cast<u32 *>(static_cast<uint8_t *>(made.tex.data) + (size_t)gy_base * w * 2U),
+                              strip_bytes);
+                gspWaitForDMA();
+            }
+            linearFree(strip);
         }
-        texels_make16(image.rgba.data(), image.width, image.height, format,
-                      stage, w, h, columns);
-        GSPGPU_FlushDataCache(stage, bytes);
-        GX_RequestDma(reinterpret_cast<u32 *>(stage), static_cast<u32 *>(made.tex.data), bytes);
-        gspWaitForDMA();
-        linearFree(stage);
         vram_fallback_textures++;
     } else {
         texels_make16(image.rgba.data(), image.width, image.height, format,
@@ -455,7 +570,7 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
     }
     made.live = true;
     made.commands = sa3ds_make_texture_commands(made.tex);
-    index = keep_texture(b, made);
+    index = keep_texture(b, made, format_alpha_kind(format, nullptr, 0));
     return true;
 }
 
@@ -475,18 +590,11 @@ bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, 
     }
     sa3ds_texture_step = 4;
     if (in_vram) {
-        void *stage = linearAlloc(bytes);
-
-        if (stage == nullptr) {
+        if (!dma_upload_vram(texels, static_cast<uint8_t *>(made.tex.data), bytes)) {
             C3D_TexDelete(&made.tex);
             sa3ds_texture_step = 2;
             return false;
         }
-        memcpy(stage, texels, bytes);
-        GSPGPU_FlushDataCache(stage, bytes);
-        GX_RequestDma(static_cast<u32 *>(stage), static_cast<u32 *>(made.tex.data), bytes);
-        gspWaitForDMA();
-        linearFree(stage);
         vram_fallback_textures++;
     } else {
         memcpy(made.tex.data, texels, bytes);
@@ -496,7 +604,7 @@ bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, 
     sa3ds_texture_step = 2;
     made.live = true;
     made.commands = sa3ds_make_texture_commands(made.tex);
-    index = keep_texture(b, made);
+    index = keep_texture(b, made, format_alpha_kind(head.format, texels, bytes));
     return true;
 }
 
@@ -558,11 +666,12 @@ void combine(uint32_t flags, bool textured, bool lit = false)
     }
     bool decal = (flags & pc::BATCH_DECAL) != 0;
     bool opaque = (flags & pc::BATCH_OPAQUE) != 0;
+    bool cutout = (flags & pc::BATCH_CUTOUT) != 0;
 
     C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, color,
                   color);
     C3D_TexEnvFunc(env, C3D_RGB, decal ? GPU_REPLACE : GPU_MODULATE);
-    if (opaque) {
+    if (opaque && !cutout) {
         C3D_TexEnvSrc(env, C3D_Alpha, decal ? GPU_CONSTANT : color,
                       color, color);
         C3D_TexEnvColor(env, 0xffffffff);
@@ -1137,7 +1246,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     bool resident_bad = false;
     float resident_made[28];
     uint32_t bound = UINT32_MAX, sampled = UINT32_MAX, combined = UINT32_MAX;
-    uint32_t blended = UINT32_MAX, tested = UINT32_MAX;
+    uint32_t blended = UINT32_MAX, tested = UINT32_MAX, alpha_tested = UINT32_MAX;
     bool packet_ready = false;
     uint32_t packet[] = {
         GPU_TRIANGLES, GPUCMD_HEADER(0, 2, GPUREG_PRIMITIVE_CONFIG),
@@ -1254,13 +1363,19 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             bound = s.texture;
             sampled = s.sample;
         }
-        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE | pc::BATCH_WHITE)) |
+        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE | pc::BATCH_WHITE | pc::BATCH_CUTOUT)) |
                                (textured ? 1U << 31 : 0) | (lit ? 1U << 30 : 0);
 
         if (combine_key != combined) {
             batch_counts[2]++;
             combine(s.flags, textured, lit);
             combined = combine_key;
+        }
+        uint32_t atest = (s.flags & pc::BATCH_CUTOUT) ? 1U : 0U;
+
+        if (atest != alpha_tested) {
+            C3D_AlphaTest(atest != 0, GPU_GEQUAL, atest != 0 ? 128 : 0);
+            alpha_tested = atest;
         }
         uint32_t blend_key = s.blend ? 0x10000U | s.src << 8 | s.dst : 0;
 
@@ -1353,7 +1468,8 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                 memcmp(gpuCmdBuf + gpuCmdBufOffset - 22, packet, 22 * sizeof(uint32_t)) == 0) {
                 constexpr uint32_t STATE_FLAGS_MASK =
                     pc::BATCH_RESIDENT | pc::BATCH_SCREEN | pc::BATCH_DECAL |
-                    pc::BATCH_OPAQUE | pc::BATCH_ENV | pc::BATCH_WHITE;
+                    pc::BATCH_OPAQUE | pc::BATCH_ENV | pc::BATCH_WHITE |
+                    pc::BATCH_CUTOUT;
                 const uint32_t burst_words = 8 + b_tlen;
                 const uint32_t draw_off = b_tlen - 22;
                 const uint32_t count_off = burst_words - 16;
@@ -1486,6 +1602,9 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         }
     }
     /* the next caller draws placed corners under the plain shader */
+    if (alpha_tested == 1U) {
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    }
     if (lit_bound) {
         C3D_BindProgram(&b.program);
         C3D_SetAttrInfo(&b.attributes);
@@ -2305,6 +2424,7 @@ void render(Backend &b)
         b.textures[index - 1].live = false;
         b.textures[index - 1].burst_ok = 0;
         b.textures[index - 1].last_sample = UINT32_MAX;
+        b.texture_alphas[index - 1] = pc::Scene::TEX_ALPHA_TRANSLUCENT;
         b.free_textures.push_back(index);
     }
     b.dying_textures.clear();

@@ -229,6 +229,16 @@ public:
      * draw's own space, and give the batches that name them and its matrix
      * in place of placed corners. null turns it off */
     void resident(const ResidentHost *host);
+    /* Per-texture alpha classification (index = texture - 1):
+     * 0 = translucent (must blend-sort), 1 = all alpha 255, 2 = binary 0/255. */
+    static constexpr uint8_t TEX_ALPHA_TRANSLUCENT = 0;
+    static constexpr uint8_t TEX_ALPHA_OPAQUE = 1;
+    static constexpr uint8_t TEX_ALPHA_CUTOUT = 2;
+    void texture_alphas(const uint8_t *kinds, size_t count)
+    {
+        tex_alphas_ = kinds;
+        tex_alpha_count_ = count;
+    }
     /* a resident batch's matrix, its object to world, 3 rows of 4 */
     const float *resident_world(uint16_t index) const { return resident_worlds_[index].m; }
     /* its light in its own space, and its palette, as light.w */
@@ -481,6 +491,10 @@ private:
     std::vector<BlendTriangle> last_blend_list_;
     Keys keys_, last_keys_;
     uint64_t worked_points_ = 0, reused_points_ = 0;
+#ifdef SA_3DS
+    const uint8_t *tex_alphas_ = nullptr;
+    size_t tex_alpha_count_ = 0;
+#endif
 };
 
 } // namespace pc

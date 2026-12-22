@@ -1878,11 +1878,13 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                 : nullptr;
         at += meshset_bytes(head);
         const sa_material &mat = materials[head.material];
-        bool blended = (mat.flags & SA_MAT_BLEND) != 0;
+        const bool orig_blended = (mat.flags & SA_MAT_BLEND) != 0;
+        bool blended = orig_blended;
+        bool cutout = false;
 
         white = white || (mat.flags & SA_MAT_WHITE) != 0;
 #ifdef SA_3DS
-        if (skip_opaque_ && !blended) {
+        if (skip_opaque_ && !orig_blended) {
             continue;
         }
 #endif
@@ -1892,10 +1894,30 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         if (mat.flags & SA_MAT_TEXTURE) {
             tex = textures[head.material];
         }
+#ifdef SA_3DS
+        if (blended && mat.src == SA_BLEND_SRC_ALPHA &&
+            mat.dst == SA_BLEND_INV_SRC_ALPHA && mat.alpha == 255 &&
+            (shade.mode == SA_SHADE_PALETTE || (mat.diffuse >> 24) == 255)) {
+            uint8_t kind = TEX_ALPHA_TRANSLUCENT;
+
+            if (tex == 0) {
+                kind = TEX_ALPHA_OPAQUE;
+            } else if (tex_alphas_ != nullptr && tex <= tex_alpha_count_) {
+                kind = tex_alphas_[tex - 1];
+            }
+            if (kind == TEX_ALPHA_OPAQUE) {
+                blended = false;
+            } else if (kind == TEX_ALPHA_CUTOUT) {
+                blended = false;
+                cutout = true;
+            }
+        }
+#endif
         state.flags = (tex != 0 ? BATCH_TEXTURE : 0) |
                       (mat.flags & SA_MAT_DECAL ? BATCH_DECAL : 0) |
                       (mat.flags & SA_MAT_OFFSET ? BATCH_OFFSET : 0) |
                       (blended ? 0 : BATCH_OPAQUE) |
+                      (cutout ? BATCH_CUTOUT : 0) |
                       (shade.mode == SA_SHADE_LIGHTS ? BATCH_NEAR : 0) |
                       static_cast<uint32_t>(shade.fog & 3) << BATCH_FOG_SHIFT;
 #ifdef SA_3DS
