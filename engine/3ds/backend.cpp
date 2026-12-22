@@ -154,6 +154,7 @@ constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 15;
 uint32_t resident_corners = 0;
 /* the resident area lies in VRAM, which needs no flush of the CPU's cache */
 bool lit_in_vram = false;
+uint32_t vram_fallback_textures = 0;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
 /* the most materials a draw's list may hold */
 constexpr uint32_t MOST_MATERIALS = 4096;
@@ -424,13 +425,34 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
     uint32_t format = texels_format16(image.rgba.data(), image.width, image.height);
     static uint32_t columns[1024];
     Texture made;
+    bool in_vram = false;
 
     if (!C3D_TexInit(&made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format)) {
-        return false;
+        if (!C3D_TexInitVRAM(&made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format)) {
+            return false;
+        }
+        in_vram = true;
     }
-    texels_make16(image.rgba.data(), image.width, image.height, format,
-                  static_cast<uint16_t *>(made.tex.data), w, h, columns);
-    C3D_TexFlush(&made.tex);
+    if (in_vram) {
+        uint32_t bytes = w * h * 2U;
+        uint16_t *stage = static_cast<uint16_t *>(linearAlloc(bytes));
+
+        if (stage == nullptr) {
+            C3D_TexDelete(&made.tex);
+            return false;
+        }
+        texels_make16(image.rgba.data(), image.width, image.height, format,
+                      stage, w, h, columns);
+        GSPGPU_FlushDataCache(stage, bytes);
+        GX_RequestDma(reinterpret_cast<u32 *>(stage), static_cast<u32 *>(made.tex.data), bytes);
+        gspWaitForDMA();
+        linearFree(stage);
+        vram_fallback_textures++;
+    } else {
+        texels_make16(image.rgba.data(), image.width, image.height, format,
+                      static_cast<uint16_t *>(made.tex.data), w, h, columns);
+        C3D_TexFlush(&made.tex);
+    }
     made.live = true;
     made.commands = sa3ds_make_texture_commands(made.tex);
     index = keep_texture(b, made);
@@ -441,15 +463,36 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
 bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, uint32_t &index)
 {
     Texture made;
+    bool in_vram = false;
+    uint32_t bytes = texels_bytes(head.width, head.height, head.format);
 
     sa3ds_texture_step = 3;
     if (!C3D_TexInit(&made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format)) {
-        return false;
+        if (!C3D_TexInitVRAM(&made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format)) {
+            return false;
+        }
+        in_vram = true;
     }
     sa3ds_texture_step = 4;
-    memcpy(made.tex.data, texels, texels_bytes(head.width, head.height, head.format));
-    sa3ds_texture_step = 5;
-    C3D_TexFlush(&made.tex);
+    if (in_vram) {
+        void *stage = linearAlloc(bytes);
+
+        if (stage == nullptr) {
+            C3D_TexDelete(&made.tex);
+            sa3ds_texture_step = 2;
+            return false;
+        }
+        memcpy(stage, texels, bytes);
+        GSPGPU_FlushDataCache(stage, bytes);
+        GX_RequestDma(static_cast<u32 *>(stage), static_cast<u32 *>(made.tex.data), bytes);
+        gspWaitForDMA();
+        linearFree(stage);
+        vram_fallback_textures++;
+    } else {
+        memcpy(made.tex.data, texels, bytes);
+        sa3ds_texture_step = 5;
+        C3D_TexFlush(&made.tex);
+    }
     sa3ds_texture_step = 2;
     made.live = true;
     made.commands = sa3ds_make_texture_commands(made.tex);
@@ -1111,6 +1154,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     };
     int culled = 0;
     bool lit_bound = false; /* the lit shader's program and buffers are bound */
+    bool palette_bound = false;
     int env_sent = -1; /* the sel last sent: 0 the mesh's uv, 1 the env map's */
     const uint32_t cmdbuf_limit = static_cast<uint32_t>(gpuCmdBufSize * CMDBUF_FULL);
     constexpr uint32_t MAX_BURST_TAIL = 44;
@@ -1127,6 +1171,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         const pc::Batch &batch = *p.batch;
         const pc::State &s = batch.state;
         bool lit = (s.flags & pc::BATCH_RESIDENT) != 0;
+        bool program_switched = false;
 
         if (lit != lit_bound) {
             /* each program keeps its own uniforms' places: the next batch
@@ -1134,16 +1179,17 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             C3D_BindProgram(lit ? &b.lit_program : &b.program);
             C3D_SetAttrInfo(lit ? &b.lit_attributes : &b.attributes);
             C3D_SetBufInfo(lit ? &b.lit_buffers : &b.buffers);
-            if (lit && b.palette_made) {
+            if (lit && b.palette_made && !palette_bound) {
                 C3D_TexBind(1, &b.palette_tex);
+                palette_bound = true;
             }
             lit_bound = lit;
+            program_switched = true;
             env_sent = -1;
             placed_world = -1;
             resident_env_ready = false;
             shown = NAN;
             combined = UINT32_MAX;
-            packet_ready = false;
         }
         float shift = s.flags & pc::BATCH_SCREEN ? 0.0F : separation;
         int world = (s.flags & pc::BATCH_SCREEN) ? 0 : 1;
@@ -1152,7 +1198,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             continue;
         }
 
-        bool uniforms_changed = false;
+        bool uniforms_changed = program_switched;
         bool resident_due = false;
         bool need_env = (s.flags & pc::BATCH_ENV) != 0;
         if (s.flags & pc::BATCH_RESIDENT) {
@@ -2653,9 +2699,12 @@ void render(Backend &b)
     sa3ds_ticks_parts[2] += sa3ds_profile_tick() - part_at;
     part_at = sa3ds_profile_tick();
 
-    /* the 3D slider: at 0 the left eye's picture alone, which the screen
-     * shows to both */
+    /* the 3D slider: at 0 (or within Old 3DS mechanical deadzone) render one
+     * eye only, preventing slider noise from halving FPS on physical hardware */
     float slider = osGet3DSliderState();
+    if ((!sa3ds_has_core2 && slider <= 0.26F) || slider < 0.05F) {
+        slider = 0.0F;
+    }
     int eyes = slider > 0.0F ? 2 : 1;
 
     for (int eye = 0; eye < eyes; eye++) {
@@ -2812,28 +2861,13 @@ sa_result sa::backend_create(sa_engine &engine)
         return SA_ERR_FULL;
     }
     if (resident_corners != 0) {
-        /* in VRAM where it has room: the GPU reads a vertex buffer there as
-         * well, and the textures, which an Old 3DS's linear memory runs short
-         * of (Mystic Ruins), keep its 1.8 MB. the CPU writes VRAM uncached */
-        /* an Old 3DS's VRAM takes a larger ring where it has the room,
-         * which its frame's single-size targets leave: a picture of Twinkle
-         * Park's spans some 36000 corners, past half of 65536, and each
-         * entry past half the ring's age went up again each picture */
+        /* Keep CPU-written resident corners in linear memory on Old 3DS:
+         * direct CPU writes to VRAM data-abort on physical Old 3DS (0x1F106808),
+         * and GX_RequestDma inside a frame stalls GSP/Azahar. New 3DS can use
+         * VRAM directly. Textures still spill to VRAM via C3D_TexInitVRAM when
+         * linear memory fills up (Mystic Ruins / train). */
         b->lit = nullptr;
-        if (!sa3ds_has_core2) {
-            /* VRAM's banks take an allocation within one, and the targets
-             * leave neither whole: the largest ring up to twice the size
-             * that one holds, in steps of 4096 corners */
-            for (uint32_t corners = 2 * resident_corners; corners > resident_corners;
-                 corners -= 4096) {
-                b->lit = static_cast<pc::LitCorner *>(vramAlloc(corners * sizeof(pc::LitCorner)));
-                if (b->lit != nullptr) {
-                    resident_corners = corners;
-                    break;
-                }
-            }
-        }
-        if (b->lit == nullptr) {
+        if (sa3ds_has_core2) {
             b->lit = static_cast<pc::LitCorner *>(vramAlloc(resident_corners * sizeof(pc::LitCorner)));
         }
         lit_in_vram = b->lit != nullptr;

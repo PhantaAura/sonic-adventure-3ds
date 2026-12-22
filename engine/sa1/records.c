@@ -429,12 +429,45 @@ static void table_release(struct table *table, uint64_t key)
     }
 }
 
-/* hash moves off small numbers first, since seeds, ids and counts are small. a
- * word equal to hash would zero it */
+/* hash moves off small numbers first, since seeds, ids and counts are small.
+ * On 32-bit ARM11, two independent 32-bit multiply lanes run ~3x faster than
+ * 64x64 multiplies while producing a full 64-bit collision-resistant key. */
 static inline uint64_t mix(uint64_t hash, const void *data, size_t bytes)
 {
     const uint8_t *at = data;
+#ifdef SA_3DS
+    uint32_t h0 = (uint32_t)hash ^ 0x9ae16a3bU;
+    uint32_t h1 = (uint32_t)(hash >> 32) ^ 0x2f90404fU;
 
+    while (bytes >= 8) {
+        uint32_t w0, w1;
+
+        memcpy(&w0, at, 4);
+        memcpy(&w1, at + 4, 4);
+        h0 = (h0 ^ w0) * 0x9e3779b1U;
+        h1 = (h1 ^ w1) * 0x85ebca77U;
+        h0 ^= h0 >> 15;
+        h1 ^= h1 >> 15;
+        at += 8;
+        bytes -= 8;
+    }
+    if (bytes >= 4) {
+        uint32_t w0;
+
+        memcpy(&w0, at, 4);
+        h0 = (h0 ^ w0) * 0x9e3779b1U;
+        at += 4;
+        bytes -= 4;
+    }
+    while (bytes-- > 0) {
+        h1 = (h1 ^ *at++) * 0x85ebca77U;
+    }
+    h0 = (h0 ^ (h1 >> 13)) * 0xc2b2ae3dU;
+    h1 = (h1 ^ (h0 >> 13)) * 0x27d4eb2fU;
+    h0 ^= h0 >> 16;
+    h1 ^= h1 >> 16;
+    return (uint64_t)h1 << 32 | h0;
+#else
     hash ^= 0x9ae16a3b2f90404fULL;
 
     while (bytes >= 8) {
@@ -461,6 +494,7 @@ static inline uint64_t mix(uint64_t hash, const void *data, size_t bytes)
         hash = (hash ^ *at++) * 0x9e3779b97f4a7c15ULL;
     }
     return hash ^ hash >> 29;
+#endif
 }
 
 /* the bytes one meshset's polygons take: index words, and uv corners */
@@ -548,7 +582,9 @@ static uint64_t model_bytes(const NJS_MODEL *model,
     if (!out) {
         return size;
     }
-    memset(out, 0, size);
+    /* Zero only header, meshset headers, and 2-byte strip padding instead of
+     * writing the entire payload twice. */
+    memset(out, 0, 40);
     put32(out, SA_CAP_INLINE_BASE + (uint32_t)at_points);
     put32(out + 4, at_normals ? SA_CAP_INLINE_BASE + (uint32_t)at_normals : 0);
     put32(out + 8, (uint32_t)points);
@@ -560,15 +596,21 @@ static uint64_t model_bytes(const NJS_MODEL *model,
     if (model->normals) {
         memcpy(out + at_normals, model->normals, 12 * points);
     }
+    memset(out + at_sets, 0, 24 * (size_t)sets);
     uint32_t data = (uint32_t)at_data;
     for (uint32_t i = 0; i < sets; i++) {
         const NJS_MESHSET *set = &model->meshsets[i];
         uint8_t *record = out + at_sets + 24 * i;
+        uint32_t raw_bytes = 2 * sizes[i].halves;
+        uint32_t pad_bytes = (raw_bytes + 3U) & ~3U;
 
         memcpy(record, set, 4);
         put32(record + 4, SA_CAP_INLINE_BASE + data);
-        memcpy(out + data, set->meshes, 2 * sizes[i].halves);
-        data += (2 * sizes[i].halves + 3) & ~3U;
+        memcpy(out + data, set->meshes, raw_bytes);
+        if (pad_bytes > raw_bytes) {
+            memset(out + data + raw_bytes, 0, pad_bytes - raw_bytes);
+        }
+        data += pad_bytes;
         if (set->vertuv) {
             put32(record + 20, SA_CAP_INLINE_BASE + data);
             memcpy(out + data, set->vertuv, 4 * sizes[i].corners);
@@ -1400,6 +1442,32 @@ static void to_world(float world[12])
 {
     const float *m = native_xmtrx();
     const float *v = _nj_view_matrix_;
+#ifdef SA_3DS
+    const uint32_t *mw = (const uint32_t *)m;
+    const uint32_t *vw = (const uint32_t *)v;
+    uint32_t rot_diff = (mw[0] ^ vw[0]) | (mw[1] ^ vw[1]) | (mw[2] ^ vw[2]) |
+                        (mw[4] ^ vw[4]) | (mw[5] ^ vw[5]) | (mw[6] ^ vw[6]) |
+                        (mw[8] ^ vw[8]) | (mw[9] ^ vw[9]) | (mw[10] ^ vw[10]);
+
+    if (rot_diff == 0) {
+        static const float ident[12] = {1.0F, 0.0F, 0.0F, 0.0F,
+                                        0.0F, 1.0F, 0.0F, 0.0F,
+                                        0.0F, 0.0F, 1.0F, 0.0F};
+        uint32_t tr_diff = (mw[12] ^ vw[12]) | (mw[13] ^ vw[13]) | (mw[14] ^ vw[14]);
+
+        memcpy(world, ident, sizeof ident);
+        if (tr_diff != 0) {
+            const double t0 = (double)m[12] - v[12];
+            const double t1 = (double)m[13] - v[13];
+            const double t2 = (double)m[14] - v[14];
+
+            world[3] = (float)(t0 * v[0] + t1 * v[1] + t2 * v[2]);
+            world[7] = (float)(t0 * v[4] + t1 * v[5] + t2 * v[6]);
+            world[11] = (float)(t0 * v[8] + t1 * v[9] + t2 * v[10]);
+        }
+        return;
+    }
+#endif
     const float m0 = m[0], m1 = m[1], m2 = m[2];
     const float m4 = m[4], m5 = m[5], m6 = m[6];
     const float m8 = m[8], m9 = m[9], m10 = m[10];
@@ -2623,6 +2691,8 @@ struct part {
     uint32_t fast_list_slot;
     uint32_t fast_tex_gen;
     uint32_t fast_mats_hash;
+    uint32_t fast_alpha_bits;
+    struct sa1_attrs fast_attrs;
     const NJS_TEXLIST *fast_texlist;
     const NJS_MATERIAL *fast_mats;
     float fast_center[4];
@@ -3079,7 +3149,8 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
      * part->reads.list skip mesh_of(), materials_named(), matlist_memos, and
      * shade_of() on unchanged stage geometry (re-validating every 64 frames). */
     int part_fast_hit = 0;
-    if (part != NULL && mode == SA_SHADE_PALETTE && !attrs->constant &&
+    uint32_t part_alpha_bits = 0;
+    if (part != NULL && mode == SA_SHADE_PALETTE &&
         model->mats != NULL && part->fast_mesh_ok && part->fast_list_ok &&
         (((picture_number + (uint32_t)(part - parts)) & 63U) != 0) &&
         part->fast_nb_point == (uint32_t)model->nbPoint &&
@@ -3088,6 +3159,8 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
         part->fast_tex_gen == matlist_tex_gen &&
         part->fast_texlist == state.texlist &&
         part->fast_mats == model->mats &&
+        (memcpy(&part_alpha_bits, &state.material.a, 4), part->fast_alpha_bits == part_alpha_bits) &&
+        memcmp(&part->fast_attrs, attrs, sizeof *attrs) == 0 &&
         memcmp(&model->center, part->fast_center, 16) == 0) {
         const uint32_t *mw = (const uint32_t *)model->mats;
         const uint32_t nw = (uint32_t)part->fast_mat_count * (sizeof(NJS_MATERIAL) / 4);
@@ -3160,7 +3233,7 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
         return;
     }
 #ifdef SA_3DS
-    else if (part != NULL && mode == SA_SHADE_PALETTE && !attrs->constant &&
+    else if (part != NULL && mode == SA_SHADE_PALETTE &&
              model->mats != NULL) {
         uint32_t memo = mesh_memo_slot(model);
         uint32_t mc = materials_named(model);
@@ -3189,6 +3262,8 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
                 part->fast_texlist = state.texlist;
                 part->fast_mats = model->mats;
                 part->fast_mats_hash = mh;
+                memcpy(&part->fast_alpha_bits, &state.material.a, 4);
+                part->fast_attrs = *attrs;
                 memcpy(part->fast_center, &model->center, 16);
                 part->fast_mesh_ok = 1;
                 part->fast_list_ok = 1;
