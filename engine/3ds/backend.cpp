@@ -271,6 +271,7 @@ struct Backend {
     std::vector<uint8_t> texture_alphas;
     std::vector<uint32_t> free_textures;
     std::vector<uint32_t> dying_textures;
+    void *vram_stage = nullptr; /* persistent 16 KB linear buffer for VRAM DMA fallback */
     pc::Scene scene;
     sa::Arena *picture = nullptr;
     sa_shade shades[256];
@@ -421,21 +422,28 @@ uint32_t keep_texture(Backend &b, const Texture &made, uint8_t alpha_kind)
     return (uint32_t)b.textures.size();
 }
 
-static bool dma_upload_vram(const uint8_t *src, uint8_t *dst, uint32_t bytes)
-{
-    uint32_t chunk = std::min<uint32_t>(bytes, 16384U);
-    void *stage = nullptr;
+static constexpr uint32_t VRAM_STAGE_BYTES = 16384U;
 
-    while (chunk >= 1024U) {
-        stage = linearAlloc(chunk);
-        if (stage != nullptr) {
-            break;
+static bool dma_upload_vram(Backend &b, const uint8_t *src, uint8_t *dst, uint32_t bytes)
+{
+    uint32_t chunk = std::min<uint32_t>(bytes, VRAM_STAGE_BYTES);
+    void *stage = b.vram_stage;
+    bool owned = false;
+
+    if (stage == nullptr) {
+        while (chunk >= 1024U) {
+            stage = linearAlloc(chunk);
+            if (stage != nullptr) {
+                owned = true;
+                break;
+            }
+            chunk >>= 1;
         }
-        chunk >>= 1;
-    }
-    if (stage == nullptr && bytes < 1024U) {
-        stage = linearAlloc(bytes);
-        chunk = bytes;
+        if (stage == nullptr && bytes < 1024U) {
+            stage = linearAlloc(bytes);
+            chunk = bytes;
+            owned = (stage != nullptr);
+        }
     }
     if (stage == nullptr) {
         return false;
@@ -448,7 +456,9 @@ static bool dma_upload_vram(const uint8_t *src, uint8_t *dst, uint32_t bytes)
         GX_RequestDma(static_cast<u32 *>(stage), reinterpret_cast<u32 *>(dst + off), n);
         gspWaitForDMA();
     }
-    linearFree(stage);
+    if (owned) {
+        linearFree(stage);
+    }
     return true;
 }
 
@@ -491,6 +501,50 @@ static uint8_t format_alpha_kind(uint32_t format, const uint8_t *texels, uint32_
     return pc::Scene::TEX_ALPHA_TRANSLUCENT;
 }
 
+/* Free textures retired by sa_resource_release once the GPU has finished
+ * reading them. Only wait for the GPU when called on the OOM retry path. */
+void flush_dying_textures(Backend &b, bool sync_gpu)
+{
+    if (b.dying_textures.empty()) {
+        return;
+    }
+    if (sync_gpu) {
+        gspWaitForP3D();
+    }
+    for (uint32_t index : b.dying_textures) {
+        C3D_TexDelete(&b.textures[index - 1].tex);
+        b.textures[index - 1].live = false;
+        b.textures[index - 1].burst_ok = 0;
+        b.textures[index - 1].last_sample = UINT32_MAX;
+        b.texture_alphas[index - 1] = pc::Scene::TEX_ALPHA_TRANSLUCENT;
+        b.free_textures.push_back(index);
+    }
+    b.dying_textures.clear();
+}
+
+static bool alloc_texture_mem(Backend &b, C3D_Tex &tex, uint16_t w, uint16_t h,
+                              GPU_TEXCOLOR fmt, bool &in_vram)
+{
+    in_vram = false;
+    if (C3D_TexInit(&tex, w, h, fmt)) {
+        return true;
+    }
+    /* During stage/train transitions, old textures sit in dying_textures until
+     * the next render() frame. Flush them now so linear RAM recovers before
+     * spilling to VRAM (where a DMA staging buffer still needs linear RAM). */
+    if (!b.dying_textures.empty() && b.picture == nullptr) {
+        flush_dying_textures(b, true);
+        if (C3D_TexInit(&tex, w, h, fmt)) {
+            return true;
+        }
+    }
+    if (C3D_TexInitVRAM(&tex, w, h, fmt)) {
+        in_vram = true;
+        return true;
+    }
+    return false;
+}
+
 /* image as a texture of the GPU's, as texels.h makes one: a power of two on
  * each side, sampled from image's nearest texel, in the 16-bit format its
  * alphas choose */
@@ -502,11 +556,8 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
     Texture made;
     bool in_vram = false;
 
-    if (!C3D_TexInit(&made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format)) {
-        if (!C3D_TexInitVRAM(&made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format)) {
-            return false;
-        }
-        in_vram = true;
+    if (!alloc_texture_mem(b, made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format, in_vram)) {
+        return false;
     }
     if (in_vram) {
         uint32_t bytes = w * h * 2U;
@@ -524,8 +575,15 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
              * upload in 8-row Morton tile strips (at most 16 KB for 1024-wide). */
             static const TexelsMorton morton;
             uint32_t strip_bytes = w * 8U * 2U;
-            uint16_t *strip = static_cast<uint16_t *>(linearAlloc(strip_bytes));
+            bool owned_strip = false;
+            uint16_t *strip = strip_bytes <= VRAM_STAGE_BYTES
+                                  ? static_cast<uint16_t *>(b.vram_stage)
+                                  : nullptr;
 
+            if (strip == nullptr) {
+                strip = static_cast<uint16_t *>(linearAlloc(strip_bytes));
+                owned_strip = (strip != nullptr);
+            }
             if (strip == nullptr) {
                 C3D_TexDelete(&made.tex);
                 return false;
@@ -560,7 +618,9 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
                               strip_bytes);
                 gspWaitForDMA();
             }
-            linearFree(strip);
+            if (owned_strip) {
+                linearFree(strip);
+            }
         }
         vram_fallback_textures++;
     } else {
@@ -582,15 +642,12 @@ bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, 
     uint32_t bytes = texels_bytes(head.width, head.height, head.format);
 
     sa3ds_texture_step = 3;
-    if (!C3D_TexInit(&made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format)) {
-        if (!C3D_TexInitVRAM(&made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format)) {
-            return false;
-        }
-        in_vram = true;
+    if (!alloc_texture_mem(b, made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format, in_vram)) {
+        return false;
     }
     sa3ds_texture_step = 4;
     if (in_vram) {
-        if (!dma_upload_vram(texels, static_cast<uint8_t *>(made.tex.data), bytes)) {
+        if (!dma_upload_vram(b, texels, static_cast<uint8_t *>(made.tex.data), bytes)) {
             C3D_TexDelete(&made.tex);
             sa3ds_texture_step = 2;
             return false;
@@ -2419,15 +2476,7 @@ void render(Backend &b)
     sa3ds_ticks_begin += sa3ds_profile_tick() - begin_at;
     uint64_t part_at = sa3ds_profile_tick();
     /* the GPU has drawn the last picture, so what it read may go */
-    for (uint32_t index : b.dying_textures) {
-        C3D_TexDelete(&b.textures[index - 1].tex);
-        b.textures[index - 1].live = false;
-        b.textures[index - 1].burst_ok = 0;
-        b.textures[index - 1].last_sample = UINT32_MAX;
-        b.texture_alphas[index - 1] = pc::Scene::TEX_ALPHA_TRANSLUCENT;
-        b.free_textures.push_back(index);
-    }
-    b.dying_textures.clear();
+    flush_dying_textures(b, false);
     /* each corner, placed once for both eyes. in play, the HUD's counters
      * go to the bottom screen instead */
     uint32_t sent = 0;
@@ -2895,6 +2944,7 @@ sa_result sa::backend_create(sa_engine &engine)
         return SA_ERR_FULL;
     }
     b->started = svcGetSystemTick();
+    b->vram_stage = linearAlloc(VRAM_STAGE_BYTES);
     b->resources.resize(engine.desc.resources);
     b->textures.reserve(engine.desc.resources);
     b->scene.open(SA_PC_BLEND_TRIANGLE);
