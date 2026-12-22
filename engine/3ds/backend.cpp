@@ -187,6 +187,8 @@ int sa3ds_hud_bottom = 0, sa3ds_hud_scale = 80;
  * four of 1024 frames keep some 90 ms ahead of the DSP */
 constexpr uint32_t AUDIO_BUFFERS = 4;
 constexpr uint32_t AUDIO_FRAMES = 1024;
+constexpr uint32_t STREAM_HW_FRAMES = 2048;
+constexpr uint32_t STREAM_HW_COUNT = pc::STREAMS;
 
 /* a corner as the GPU takes it: clip space, uv, and RGBA bytes */
 struct Corner {
@@ -298,6 +300,16 @@ struct Backend {
     LightEvent audio_due;
     ndspWaveBuf waves[AUDIO_BUFFERS];
     int16_t *wave_data = nullptr;
+    /* Hardware NDSP channels 1..2 for the 2 ADX music/voice streams */
+    bool hw_streams = false;
+    int16_t *stream_wave_data = nullptr;
+    ndspWaveBuf stream_waves[STREAM_HW_COUNT][AUDIO_BUFFERS] = {};
+    uint32_t stream_serial[STREAM_HW_COUNT] = {};
+    uint32_t stream_rate[STREAM_HW_COUNT] = {};
+    uint32_t stream_channels[STREAM_HW_COUNT] = {};
+    bool stream_active[STREAM_HW_COUNT] = {};
+    float stream_gain[STREAM_HW_COUNT] = {};
+    bool stream_mono[STREAM_HW_COUNT] = {};
 };
 
 void open_sound(Backend &b);
@@ -3585,6 +3597,86 @@ void guard_mixing(Backend &b, uint64_t mixing_ticks)
     }
 }
 
+static void set_stream_mix(int ch, uint32_t channels, bool mono, float gain)
+{
+    float mix[12] = {};
+
+    if (channels == 2) {
+        if (mono) {
+            mix[0] = mix[1] = mix[2] = mix[3] = gain;
+        } else {
+            mix[0] = gain;
+            mix[3] = gain;
+        }
+    } else {
+        mix[0] = gain;
+        mix[1] = gain;
+    }
+    ndspChnSetMix(ch, mix);
+}
+
+static void service_hw_streams(Backend &b)
+{
+    if (!b.hw_streams) {
+        return;
+    }
+    for (uint32_t i = 0; i < STREAM_HW_COUNT; i++) {
+        const int ch = static_cast<int>(1U + i);
+        const pc::Sound::StreamHwInfo info = b.sound.stream_hw_info(i);
+
+        if (!info.playing || info.rate == 0 || info.channels == 0 || info.channels > 2) {
+            if (b.stream_active[i]) {
+                ndspChnWaveBufClear(ch);
+                for (ndspWaveBuf &w : b.stream_waves[i]) {
+                    w.status = NDSP_WBUF_FREE;
+                }
+                b.stream_active[i] = false;
+            }
+            continue;
+        }
+        const bool restart = !b.stream_active[i] ||
+                             info.serial != b.stream_serial[i] ||
+                             info.rate != b.stream_rate[i] ||
+                             info.channels != b.stream_channels[i];
+
+        if (restart) {
+            ndspChnWaveBufClear(ch);
+            ndspChnReset(ch);
+            ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
+            ndspChnSetRate(ch, static_cast<float>(info.rate));
+            ndspChnSetFormat(ch, info.channels == 2 ? NDSP_FORMAT_STEREO_PCM16
+                                                    : NDSP_FORMAT_MONO_PCM16);
+            set_stream_mix(ch, info.channels, info.mono, info.gain);
+            for (ndspWaveBuf &w : b.stream_waves[i]) {
+                w.status = NDSP_WBUF_FREE;
+            }
+            b.stream_serial[i] = info.serial;
+            b.stream_rate[i] = info.rate;
+            b.stream_channels[i] = info.channels;
+            b.stream_gain[i] = info.gain;
+            b.stream_mono[i] = info.mono;
+            b.stream_active[i] = true;
+        } else if (info.gain != b.stream_gain[i] || info.mono != b.stream_mono[i]) {
+            set_stream_mix(ch, info.channels, info.mono, info.gain);
+            b.stream_gain[i] = info.gain;
+            b.stream_mono[i] = info.mono;
+        }
+        for (ndspWaveBuf &wave : b.stream_waves[i]) {
+            if (wave.status != NDSP_WBUF_FREE && wave.status != NDSP_WBUF_DONE) {
+                continue;
+            }
+            uint32_t got = b.sound.stream_pull(i, wave.data_pcm16, STREAM_HW_FRAMES);
+
+            if (got == 0) {
+                break;
+            }
+            wave.nsamples = got;
+            DSP_FlushDataCache(wave.data_pcm16, got * info.channels * sizeof(int16_t));
+            ndspChnWaveBufAdd(ch, &wave);
+        }
+    }
+}
+
 void audio_main(void *data)
 {
     Backend &b = *static_cast<Backend *>(data);
@@ -3623,6 +3715,7 @@ void audio_main(void *data)
             DSP_FlushDataCache(wave.data_pcm16, AUDIO_FRAMES * 4);
             ndspChnWaveBufAdd(0, &wave);
         }
+        service_hw_streams(b);
         sa3ds_audio_busy = 0;
         LightEvent_Wait(&b.audio_due);
     }
@@ -3671,6 +3764,24 @@ void open_sound(Backend &b)
         b.waves[i].status = NDSP_WBUF_FREE;
     }
     LightEvent_Init(&b.audio_due, RESET_ONESHOT);
+    b.stream_wave_data = static_cast<int16_t *>(
+        linearAlloc(STREAM_HW_COUNT * AUDIO_BUFFERS * STREAM_HW_FRAMES * 2 * sizeof(int16_t)));
+    if (b.stream_wave_data != nullptr) {
+        memset(b.stream_wave_data, 0,
+               STREAM_HW_COUNT * AUDIO_BUFFERS * STREAM_HW_FRAMES * 4);
+        for (uint32_t s = 0; s < STREAM_HW_COUNT; s++) {
+            for (uint32_t i = 0; i < AUDIO_BUFFERS; i++) {
+                b.stream_waves[s][i].data_pcm16 =
+                    b.stream_wave_data + (s * AUDIO_BUFFERS + i) * STREAM_HW_FRAMES * 2;
+                b.stream_waves[s][i].nsamples = STREAM_HW_FRAMES;
+                b.stream_waves[s][i].status = NDSP_WBUF_FREE;
+            }
+            b.stream_active[s] = false;
+        }
+        b.hw_streams = true;
+        b.sound.set_streams_external(true);
+        fprintf(stderr, "engine: ADX streams offloaded to hardware NDSP channels 1..2\n");
+    }
     ndspSetCallback(audio_ready, &b);
     b.sound_made = true;
     /* the New 3DS's third core, which the game's thread leaves free, where
@@ -3734,8 +3845,18 @@ void close_sound(Backend &b)
     threadJoin(b.audio, U64_MAX);
     threadFree(b.audio);
     ndspChnWaveBufClear(0);
+    if (b.hw_streams) {
+        for (uint32_t i = 0; i < STREAM_HW_COUNT; i++) {
+            ndspChnWaveBufClear(static_cast<int>(1U + i));
+        }
+    }
     ndspSetCallback(nullptr, nullptr);
     ndspExit();
+    if (b.stream_wave_data != nullptr) {
+        linearFree(b.stream_wave_data);
+        b.stream_wave_data = nullptr;
+    }
+    b.hw_streams = false;
     linearFree(b.wave_data);
     b.sound.destroy();
     b.sound_made = false;

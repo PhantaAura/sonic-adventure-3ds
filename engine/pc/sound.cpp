@@ -1400,6 +1400,13 @@ void Sound::start_stream(uint32_t index, const uint8_t *data, uint32_t bytes)
     s.block_at = ~0U;
     s.position = 0;
     s.ending = false;
+#ifdef SA_3DS
+    stream_serial_[index]++;
+    if (streams_external_) {
+        s.playing = true;
+        return;
+    }
+#endif
     s.playing = stream_take(s, s.current);
     if (s.playing && !stream_take(s, s.following)) {
         s.ending = true;
@@ -2850,7 +2857,7 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
             }
         }
         for (Stream &s : streams_) {
-            if (s.playing) {
+            if (s.playing && !streams_external_) {
                 stream_block(s, left, right, n);
             }
         }
@@ -2863,6 +2870,71 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
         sa3ds_mix_frames += n;
         f += n;
     }
+}
+#endif
+
+#ifdef SA_3DS
+Sound::StreamHwInfo Sound::stream_hw_info(uint32_t index) const
+{
+    StreamHwInfo info;
+
+    if (index >= STREAMS) {
+        return info;
+    }
+    const Stream &s = streams_[index];
+
+    info.playing = s.playing;
+    info.mono = mono_;
+    info.rate = s.rate;
+    info.channels = s.channels;
+    info.serial = stream_serial_[index];
+    info.gain = s.gain;
+    return info;
+}
+
+uint32_t Sound::stream_pull(uint32_t index, int16_t *out, uint32_t frames)
+{
+    if (index >= STREAMS || out == nullptr || frames == 0) {
+        return 0;
+    }
+    Stream &s = streams_[index];
+
+    if (!s.playing || s.channels == 0 || s.channels > STREAM_CHANNELS) {
+        return 0;
+    }
+    uint32_t written = 0;
+
+    if (s.lead >= 1.0 && s.rate > 0) {
+        double out_rate = rate() > 0.0 ? rate() : 44100.0;
+        uint32_t lead_samples = static_cast<uint32_t>(s.lead * (static_cast<double>(s.rate) / out_rate));
+        uint32_t zeros = lead_samples < frames ? lead_samples : frames;
+
+        if (zeros > 0) {
+            memset(out, 0, zeros * s.channels * sizeof(int16_t));
+            written += zeros;
+            s.lead -= static_cast<double>(zeros) * (out_rate / static_cast<double>(s.rate));
+            if (s.lead < 0.0) {
+                s.lead = 0.0;
+            }
+        }
+    }
+    while (written < frames) {
+        int16_t pair[STREAM_CHANNELS] = {0, 0};
+
+        if (!stream_take(s, pair)) {
+            s.playing = false;
+            s.ending = true;
+            break;
+        }
+        if (s.channels == 2) {
+            out[written * 2] = pair[0];
+            out[written * 2 + 1] = pair[1];
+        } else {
+            out[written] = pair[0];
+        }
+        written++;
+    }
+    return written;
 }
 #endif
 
@@ -2899,7 +2971,11 @@ void Sound::render(int16_t *out, uint32_t frames)
             }
         }
         for (Stream &s : streams_) {
-            if (s.playing) {
+            if (s.playing
+#ifdef SA_3DS
+                && !streams_external_
+#endif
+            ) {
                 stream_frame(s, left, right);
             }
         }

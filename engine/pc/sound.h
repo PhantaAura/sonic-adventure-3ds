@@ -210,6 +210,20 @@ public:
     void set_rate(double hz);
     double rate() const;
     bool effects_bypassed() const { return effects_bypassed_; }
+#ifdef SA_3DS
+    void set_streams_external(bool on) { streams_external_ = on; }
+    bool streams_external() const { return streams_external_; }
+    struct StreamHwInfo {
+        bool playing = false;
+        bool mono = false;
+        uint32_t rate = 0;
+        uint32_t channels = 0;
+        uint32_t serial = 0;
+        float gain = 0.0F;
+    };
+    StreamHwInfo stream_hw_info(uint32_t index) const;
+    uint32_t stream_pull(uint32_t index, int16_t *out, uint32_t frames);
+#endif
 
 private:
     bool push(const Entry &entry, const void *data, uint32_t bytes);
@@ -290,6 +304,10 @@ private:
      * changes them: note_on inserts, voice_frame retires, silence clears. */
     uint8_t active_voices_[VOICES] = {};
     uint32_t active_voice_count_ = 0;
+#ifdef SA_3DS
+    bool streams_external_ = false;
+    uint32_t stream_serial_[STREAMS] = {};
+#endif
     void activate_voice(Voice &voice);
     Channel channels_[PORTS][CHANNELS] = {};
     Stream streams_[STREAMS] = {};
