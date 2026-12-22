@@ -1035,7 +1035,7 @@ sa_handle Client::packed_texture(int place)
         }
         gpu_bytes[place] &= 0x7fffffffu;
     }
-    constexpr uint32_t WINDOW = 512U << 10;
+    constexpr uint32_t WINDOW = 128U << 10;
     const uint32_t at = gpu_offsets[place], size = gpu_bytes[place];
 
     sa3ds_texture_step = 1;
@@ -1051,6 +1051,7 @@ sa_handle Client::packed_texture(int place)
         gpu_window.resize(got);
         if (got < size) {
             gpu_window.clear();
+            gpu_window.shrink_to_fit();
             failures["can't read a texture from textures.gpu"]++;
             sa3ds_texture_step = 0;
             return SA_NULL;
@@ -1058,6 +1059,10 @@ sa_handle Client::packed_texture(int place)
     }
     std::vector<uint8_t> bytes(gpu_window.begin() + (at - gpu_window_at),
                                gpu_window.begin() + (at - gpu_window_at) + size);
+    if (gpu_window.capacity() > WINDOW * 2U) {
+        gpu_window.clear();
+        gpu_window.shrink_to_fit();
+    }
     sa3ds_texture_step = 2;
     sa_handle made = make(SA_KIND_TEXTURE, SA_FORMAT_GPU, std::move(bytes));
 

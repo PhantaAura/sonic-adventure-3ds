@@ -2504,58 +2504,63 @@ void render(Backend &b)
      * stay where they stand, and end a run. settings.txt's "batchsort 1"
      * turns it on; by default the batches keep the scene's order */
     static std::vector<const pc::Batch *> order;
-    size_t run = 0;
-    /* Sort depth-writing non-decal opaque runs by (resident, texture, state)
-     * so resident models sharing a texture bind it once and stay in one tight
-     * burst. BATCH_OFFSET is excluded from the blocker because 3DS does not
-     * render specular offset colors; hardware Z-buffer keeps exact visibility. */
+    static std::vector<const pc::Batch *> tail;
+    /* Group all depth-writing non-decal opaque world batches ahead of
+     * opaque decals/non-depth-write/screen batches so decals sprinkled through
+     * a stage (Twinkle Park, Mystic Ruins, Station Square) no longer fragment
+     * the opaque pass and thrash lit/placed shaders and combiners. */
     auto sortable = [](const pc::Batch &batch) {
         return (batch.state.flags & (pc::BATCH_SCREEN | pc::BATCH_DECAL)) == 0 &&
                (batch.state.flags & pc::BATCH_OPAQUE) != 0 && !batch.state.blend &&
                batch.state.depth_write;
     };
-    auto end_run = [&]() {
-        if (order.size() - run > 1) {
-            std::sort(order.begin() + run, order.end(),
-                             [](const pc::Batch *x, const pc::Batch *y) {
-                                 uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
-                                 uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
+    auto sort_opaque = [](std::vector<const pc::Batch *> &vec) {
+        if (vec.size() > 1) {
+            std::sort(vec.begin(), vec.end(),
+                      [](const pc::Batch *x, const pc::Batch *y) {
+                          uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
+                          uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
 
-                                 if (rx != ry) {
-                                     return rx > ry;
-                                 }
-                                 if (rx != 0 && x->state.reserved != y->state.reserved) {
-                                     return x->state.reserved < y->state.reserved;
-                                 }
-                                 if (x->state.texture != y->state.texture) {
-                                     return x->state.texture < y->state.texture;
-                                 }
-                                 if (x->state.flags != y->state.flags) {
-                                     return x->state.flags < y->state.flags;
-                                 }
-                                 if (x->state.cull != y->state.cull) {
-                                     return x->state.cull < y->state.cull;
-                                 }
-                                 return x->state.sample < y->state.sample;
-                             });
+                          if (rx != ry) {
+                              return rx > ry;
+                          }
+                          if (rx != 0 && x->state.reserved != y->state.reserved) {
+                              return x->state.reserved < y->state.reserved;
+                          }
+                          uint32_t cx = x->state.flags & (pc::BATCH_CUTOUT | pc::BATCH_WHITE);
+                          uint32_t cy = y->state.flags & (pc::BATCH_CUTOUT | pc::BATCH_WHITE);
+
+                          if (cx != cy) {
+                              return cx < cy;
+                          }
+                          if (x->state.texture != y->state.texture) {
+                              return x->state.texture < y->state.texture;
+                          }
+                          if (x->state.flags != y->state.flags) {
+                              return x->state.flags < y->state.flags;
+                          }
+                          if (x->state.cull != y->state.cull) {
+                              return x->state.cull < y->state.cull;
+                          }
+                          return x->state.sample < y->state.sample;
+                      });
         }
-        run = order.size();
     };
 
     order.clear();
+    tail.clear();
     const bool do_batch_sort = batches.size() > 1;
     if (do_batch_sort) {
         order.reserve(batches.size());
         for (const pc::Batch &batch : batches) {
-            if (!sortable(batch)) {
-                end_run();
-            }
-            order.push_back(&batch);
-            if (!sortable(batch)) {
-                run = order.size();
+            if (sortable(batch)) {
+                order.push_back(&batch);
+            } else {
+                tail.push_back(&batch);
             }
         }
-        end_run();
+        sort_opaque(order);
+        order.insert(order.end(), tail.begin(), tail.end());
     }
     b.geometry_dropped_batches = 0;
     const size_t batch_total = do_batch_sort ? order.size() : batches.size();
@@ -4374,6 +4379,10 @@ void sa_3ds_close(sa_engine *engine)
             (unsigned long)b.pictures, (unsigned long)b.refused);
     vmu_game_stop(VMU_GAME_OFF);
     close_sound(b);
+    if (b.vram_stage != nullptr) {
+        linearFree(b.vram_stage);
+        b.vram_stage = nullptr;
+    }
     if (b.gpu) {
         for (Texture &t : b.textures) {
             if (t.live) {
