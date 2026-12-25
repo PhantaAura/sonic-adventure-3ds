@@ -185,7 +185,9 @@ extern "C" int sa3ds_hud_bottom, sa3ds_hud_scale;
 int sa3ds_hud_bottom = 0, sa3ds_hud_scale = 80;
 /* the sound's buffers on the DSP, and the frames of two samples each holds:
  * four of 1024 frames keep some 90 ms ahead of the DSP */
-constexpr uint32_t AUDIO_BUFFERS = 4;
+/* six buffers of 1024 frames keep ~188 ms ahead of the DSP on channel 0,
+ * and six of 2048 frames keep ~278 ms ahead on hardware stream channels 1..2 */
+constexpr uint32_t AUDIO_BUFFERS = 6;
 constexpr uint32_t AUDIO_FRAMES = 1024;
 constexpr uint32_t STREAM_HW_FRAMES = 2048;
 constexpr uint32_t STREAM_HW_COUNT = pc::STREAMS;
@@ -1434,8 +1436,9 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         }
         uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE | pc::BATCH_WHITE | pc::BATCH_CUTOUT)) |
                                (textured ? 1U << 31 : 0) | (lit ? 1U << 30 : 0);
+        bool combine_changed = combine_key != combined;
 
-        if (combine_key != combined) {
+        if (combine_changed) {
             batch_counts[2]++;
             combine(s.flags, textured, lit);
             combined = combine_key;
@@ -1514,10 +1517,13 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             uint32_t &b_tlen = lit ? lit_burst_tail_len : burst_tail_len;
             uint32_t *b_tail = lit ? lit_burst_tail : burst_tail;
 
-            if (!b_ready && gpuCmdBufOffset >= before_draw + 30 &&
-                gpuCmdBufOffset <= before_draw + 8 + MAX_BURST_TAIL) {
-                uint32_t total = gpuCmdBufOffset - before_draw;
-                uint32_t tlen = total - 8;
+            /* Only calibrate the burst tail when citro3d emitted ONLY the
+             * texture bind (8 words) + texunit config/clear/lod (6 words) +
+             * draw packet (22 words) = 36 words total (tlen == 28), never when
+             * combine() also emitted TexEnv registers into the tail. */
+            if (!b_ready && !combine_changed && gpuCmdBufOffset == before_draw + 36) {
+                uint32_t total = 36;
+                uint32_t tlen = 28;
                 const uint32_t *prefix = gpuCmdBuf + before_draw;
                 const Texture &cur_tex = b.textures[s.texture - 1];
 
@@ -3615,11 +3621,36 @@ static void set_stream_mix(int ch, uint32_t channels, bool mono, float gain)
     ndspChnSetMix(ch, mix);
 }
 
-static void service_hw_streams(Backend &b)
+static void refill_sfx_channel(Backend &b)
+{
+    for (ndspWaveBuf &wave : b.waves) {
+        if (wave.status != NDSP_WBUF_FREE && wave.status != NDSP_WBUF_DONE) {
+            continue;
+        }
+        uint64_t mixing = svcGetSystemTick();
+
+        b.sound.render(wave.data_pcm16, AUDIO_FRAMES);
+        mixing = svcGetSystemTick() - mixing;
+        sa3ds_ticks_audio += mixing;
+        guard_mixing(b, mixing);
+        for (uint32_t i = 0; i < AUDIO_FRAMES * 2; i++) {
+            int v = wave.data_pcm16[i] < 0 ? -wave.data_pcm16[i] : wave.data_pcm16[i];
+
+            sa_3ds_audio_peak = v > (int)sa_3ds_audio_peak ? (uint32_t)v
+                                                           : sa_3ds_audio_peak;
+        }
+        DSP_FlushDataCache(wave.data_pcm16, AUDIO_FRAMES * 4);
+        ndspChnWaveBufAdd(0, &wave);
+    }
+}
+
+static bool service_hw_streams(Backend &b)
 {
     if (!b.hw_streams) {
-        return;
+        return false;
     }
+    bool more_free = false;
+
     for (uint32_t i = 0; i < STREAM_HW_COUNT; i++) {
         const int ch = static_cast<int>(1U + i);
         const pc::Sound::StreamHwInfo info = b.sound.stream_hw_info(i);
@@ -3661,9 +3692,17 @@ static void service_hw_streams(Backend &b)
             b.stream_gain[i] = info.gain;
             b.stream_mono[i] = info.mono;
         }
+        /* Refill at most one buffer per stream before giving channel 0 a
+         * chance to top up, so SD/romfs reads on streams never starve SFX. */
+        uint32_t filled = 0;
+
         for (ndspWaveBuf &wave : b.stream_waves[i]) {
             if (wave.status != NDSP_WBUF_FREE && wave.status != NDSP_WBUF_DONE) {
                 continue;
+            }
+            if (filled >= 1U) {
+                more_free = true;
+                break;
             }
             uint32_t got = b.sound.stream_pull(i, wave.data_pcm16, STREAM_HW_FRAMES);
 
@@ -3673,8 +3712,10 @@ static void service_hw_streams(Backend &b)
             wave.nsamples = got;
             DSP_FlushDataCache(wave.data_pcm16, got * info.channels * sizeof(int16_t));
             ndspChnWaveBufAdd(ch, &wave);
+            filled++;
         }
     }
+    return more_free;
 }
 
 void audio_main(void *data)
@@ -3696,26 +3737,11 @@ void audio_main(void *data)
             audio_underruns++;
         }
         started = true;
-        for (ndspWaveBuf &wave : b.waves) {
-            if (wave.status != NDSP_WBUF_FREE && wave.status != NDSP_WBUF_DONE) {
-                continue;
-            }
-            uint64_t mixing = svcGetSystemTick();
-
-            b.sound.render(wave.data_pcm16, AUDIO_FRAMES);
-            mixing = svcGetSystemTick() - mixing;
-            sa3ds_ticks_audio += mixing;
-            guard_mixing(b, mixing);
-            for (uint32_t i = 0; i < AUDIO_FRAMES * 2; i++) {
-                int v = wave.data_pcm16[i] < 0 ? -wave.data_pcm16[i] : wave.data_pcm16[i];
-
-                sa_3ds_audio_peak = v > (int)sa_3ds_audio_peak ? (uint32_t)v
-                                                               : sa_3ds_audio_peak;
-            }
-            DSP_FlushDataCache(wave.data_pcm16, AUDIO_FRAMES * 4);
-            ndspChnWaveBufAdd(0, &wave);
+        refill_sfx_channel(b);
+        while (!b.audio_quit && service_hw_streams(b)) {
+            refill_sfx_channel(b);
         }
-        service_hw_streams(b);
+        refill_sfx_channel(b);
         sa3ds_audio_busy = 0;
         LightEvent_Wait(&b.audio_due);
     }

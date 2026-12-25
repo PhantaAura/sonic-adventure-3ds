@@ -416,13 +416,22 @@ const uint8_t *Sound::stream_at(Stream &s, uint32_t at, uint32_t n)
     if (s.file != nullptr &&
         (at < s.window_at || at + n > s.window_at + s.window_bytes)) {
         FILE *file = static_cast<FILE *>(s.file);
+        /* Align reads to 4 KB blocks for faster SD/romfs transfers while
+         * keeping [at, at + n) inside the 64 KB window. */
+        uint32_t aligned = at & ~4095U;
+        if (at + n > aligned + STREAM_WINDOW) {
+            aligned = at;
+        }
+        const uint32_t cur_end = s.window_at + s.window_bytes;
 
-        s.window_at = at;
+        s.window_at = aligned;
         s.window_bytes = 0;
-        if (fseek(file, static_cast<long>(s.base + at), SEEK_SET) == 0) {
+        if (aligned == cur_end && cur_end != 0) {
+            s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
+        } else if (fseek(file, static_cast<long>(s.base + aligned), SEEK_SET) == 0) {
             s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
         }
-        if (n > s.window_bytes) {
+        if (at < s.window_at || at + n > s.window_at + s.window_bytes) {
             return nullptr;
         }
     }
@@ -555,6 +564,7 @@ sa_result Sound::stream_file(uint32_t index, void *file, uint32_t base,
         }
         return SA_ERR_INVALID;
     }
+    setvbuf(static_cast<FILE *>(file), nullptr, _IONBF, 0);
     entry.what = ENTRY_STREAM;
     entry.stream = index;
     entry.file = file;
@@ -1827,33 +1837,51 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
         return nullptr;
     }
     pcm_cache_clock_++;
-    PcmCacheEntry *victim = &pcm_cache_[0];
+    PcmCacheEntry *victim = nullptr;
 
     for (PcmCacheEntry &e : pcm_cache_) {
         if (e.pcm != nullptr && e.start == v.start &&
             e.loop_start == loop_start_key && e.loop_end == v.loop_end) {
             e.used = pcm_cache_clock_;
+            e.used_frame = pcm_cache_frame_;
             return e.pcm;
         }
         if (e.pcm == nullptr) {
             victim = &e;
-        } else if (victim->pcm != nullptr && e.used < victim->used) {
+        } else if ((victim == nullptr || victim->pcm != nullptr) &&
+                   e.used_frame != pcm_cache_frame_ &&
+                   (victim == nullptr || e.used < victim->used)) {
             victim = &e;
         }
     }
     const uint32_t need_bytes = (v.loop_end + 1) * sizeof(int16_t);
 
-    /* Evict oldest entries until total cached PCM stays under PCM_CACHE_MAX_BYTES. */
+    /* Never evict entries actively used in this render block — if concurrent
+     * voices exceed PCM_CACHE_MAX_BYTES, fall back to incremental ADPCM decode
+     * instead of thrashing sibling voices every 64 samples. */
+    uint32_t evictable_bytes = 0;
+
+    for (const PcmCacheEntry &e : pcm_cache_) {
+        if (e.pcm != nullptr && e.used_frame != pcm_cache_frame_) {
+            evictable_bytes += e.pcm_bytes;
+        }
+    }
+    if (pcm_cache_bytes_ - evictable_bytes + need_bytes > PCM_CACHE_MAX_BYTES ||
+        victim == nullptr) {
+        return nullptr;
+    }
+    /* Evict oldest unpinned entries until total cached PCM stays under budget. */
     while (pcm_cache_bytes_ + need_bytes > PCM_CACHE_MAX_BYTES) {
         PcmCacheEntry *oldest = nullptr;
 
         for (PcmCacheEntry &e : pcm_cache_) {
-            if (e.pcm != nullptr && (oldest == nullptr || e.used < oldest->used)) {
+            if (e.pcm != nullptr && e.used_frame != pcm_cache_frame_ &&
+                (oldest == nullptr || e.used < oldest->used)) {
                 oldest = &e;
             }
         }
         if (oldest == nullptr) {
-            break;
+            return nullptr;
         }
         pcm_cache_bytes_ -= oldest->pcm_bytes;
         free(oldest->pcm);
@@ -1885,6 +1913,7 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
     victim->byte_len = byte_len;
     victim->pcm_bytes = need_bytes;
     victim->used = pcm_cache_clock_;
+    victim->used_frame = pcm_cache_frame_;
     victim->pcm = pcm;
     pcm_cache_bytes_ += need_bytes;
     return pcm;
@@ -2843,6 +2872,7 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
         }
         memset(left, 0, n * sizeof left[0]);
         memset(right, 0, n * sizeof right[0]);
+        pcm_cache_frame_++;
         for (uint32_t i = 0; i < active_voice_count_;) {
             Voice &v = voices_[active_voices_[i]];
 
@@ -2919,20 +2949,49 @@ uint32_t Sound::stream_pull(uint32_t index, int16_t *out, uint32_t frames)
         }
     }
     while (written < frames) {
-        int16_t pair[STREAM_CHANNELS] = {0, 0};
-
-        if (!stream_take(s, pair)) {
+        if (s.loops && s.next >= s.loop_end) {
+            s.next = s.loop_start;
+            s.block_at = ~0U;
+        }
+        if (!s.loops && s.next >= s.samples) {
             s.playing = false;
             s.ending = true;
             break;
         }
-        if (s.channels == 2) {
-            out[written * 2] = pair[0];
-            out[written * 2 + 1] = pair[1];
-        } else {
-            out[written] = pair[0];
+        if (s.block_at == ~0U || s.next < s.block_at ||
+            s.next >= s.block_at + ADX_CODES) {
+            if (!stream_decode(s)) {
+                s.playing = false;
+                s.ending = true;
+                break;
+            }
         }
-        written++;
+        const uint32_t in_blk = s.next - s.block_at;
+        const uint32_t blk_rem = ADX_CODES - in_blk;
+        const uint32_t end_at = s.loops ? s.loop_end : s.samples;
+        const uint32_t end_rem = end_at - s.next;
+        uint32_t chunk = frames - written;
+
+        if (blk_rem < chunk) {
+            chunk = blk_rem;
+        }
+        if (end_rem < chunk) {
+            chunk = end_rem;
+        }
+        if (s.channels == 2) {
+            const int16_t *__restrict b0 = s.block[0] + in_blk;
+            const int16_t *__restrict b1 = s.block[1] + in_blk;
+            int16_t *__restrict dst = out + written * 2;
+
+            for (uint32_t k = 0; k < chunk; k++) {
+                dst[k * 2] = b0[k];
+                dst[k * 2 + 1] = b1[k];
+            }
+        } else {
+            memcpy(out + written, s.block[0] + in_blk, chunk * sizeof(int16_t));
+        }
+        s.next += chunk;
+        written += chunk;
     }
     return written;
 }

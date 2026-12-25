@@ -900,23 +900,22 @@ static uint32_t mesh_of(const NJS_MODEL *model)
     uint64_t nbytes = 0;
 
 #ifdef SA_3DS
-    /* Fast trusted path (31 of 32 pictures for proven immutable models): verify
-     * header/counts/center from compact mesh_memos without cache-missing into
-     * the 1.5 MB own_bytes snapshot buffer or scanning meshsets. */
+    /* Fast trusted path (63 of 64 pictures for proven immutable models): ONLY
+     * take this when the mesh is still live at its cached slot in meshes. If
+     * it aged out (MESH_KEEP) or moved in table_tidy, fall through to full
+     * spans=1 verification so sizes[] is always computed before model_bytes. */
     if (!spans && snapshot &&
         (uint32_t)model->nbPoint == mesh_memos[memo].nb_point &&
         model->nbMeshset == mesh_memos[memo].nb_meshset &&
         model->nbMat == mesh_memos[memo].nb_mat &&
         (model->normals != NULL) == (mesh_memos[memo].has_normals != 0) &&
         memcmp(&model->center, mesh_memos[memo].center, 16) == 0) {
-        hash = mesh_memos[memo].hash;
-        snapshot_matches++;
-        snap_hit = 1;
-        nbytes = snapshot_bytes;
+        uint64_t cached_hash = mesh_memos[memo].hash;
         uint32_t s = mesh_memos[memo].slot;
 
-        if (s < TABLE_SLOTS && meshes.keys[s] == hash) {
-            meshes.named = hash;
+        if (s < TABLE_SLOTS && meshes.keys[s] == cached_hash) {
+            snapshot_matches++;
+            meshes.named = cached_hash;
             id = meshes.ids[s];
             if (meshes.used[s] != picture_number) {
                 meshes.used[s] = picture_number;
@@ -927,7 +926,8 @@ static uint32_t mesh_of(const NJS_MODEL *model)
             sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
             return id;
         }
-    } else
+        spans = 1;
+    }
 #endif
     if (snapshot && model_snapshot_same(model, sizes, snapshot, snapshot_bytes, spans)) {
         hash = mesh_memos[memo].hash;
@@ -984,6 +984,17 @@ static uint32_t mesh_of(const NJS_MODEL *model)
         if (own_snapshots && !snap_hit && own_size[memo] == nbytes && nbytes != 0) {
             emit(SA_CAP_MESH, &mesh, sizeof mesh, own_bytes[memo], (uint32_t)nbytes);
         } else {
+            if (snap_hit && !spans) {
+                for (uint32_t i = 0; i < model->nbMeshset; i++) {
+                    set_size(&model->meshsets[i], &sizes[i]);
+                }
+            }
+            uint64_t out_bytes = model_bytes(model, sizes, NULL);
+
+            if (out_bytes > MESH_ROOM) {
+                records_refused++;
+                return SA_CAP_NONE;
+            }
             emit(SA_CAP_MESH, &mesh, sizeof mesh, mesh_bytes,
                  (uint32_t)model_bytes(model, sizes, mesh_bytes));
         }

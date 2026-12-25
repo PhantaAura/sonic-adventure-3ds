@@ -32,7 +32,7 @@ constexpr uint32_t FX_OUTPUTS = 16;
  * STREAM_WINDOW bytes (Sound::stream_file) */
 constexpr uint32_t SOUND_BYTES = 3U << 20;
 constexpr uint32_t STREAM_BYTES = 32U << 20;
-constexpr uint32_t STREAM_WINDOW = 32U << 10;
+constexpr uint32_t STREAM_WINDOW = 64U << 10;
 #else
 /* the byte ring's size. the ring carries banks and streams to the render.
  * in any two vsyncs, the game gives at most a stage's banks, two music
@@ -248,8 +248,8 @@ private:
     void voice_frame(Voice &voice, float &left, float &right);
 #ifdef SA_3DS
     static constexpr uint32_t PCM_CACHE_SLOTS = 16;
-    static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 98304;
-    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 524288;
+    static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 32768;
+    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 393216;
     struct PcmCacheEntry {
         uint32_t start = 0;
         uint32_t loop_start = 0;
@@ -257,11 +257,13 @@ private:
         uint32_t byte_len = 0;
         uint32_t pcm_bytes = 0;
         uint32_t used = 0;
+        uint32_t used_frame = 0;
         int16_t *pcm = nullptr;
     };
     PcmCacheEntry pcm_cache_[PCM_CACHE_SLOTS] = {};
     uint32_t pcm_cache_bytes_ = 0;
     uint32_t pcm_cache_clock_ = 0;
+    uint32_t pcm_cache_frame_ = 0;
     const int16_t *pcm_cache_get(const Voice &v);
     void pcm_cache_invalidate(uint32_t addr, uint32_t bytes);
     void pcm_cache_clear();
