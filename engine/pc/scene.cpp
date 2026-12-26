@@ -1043,6 +1043,7 @@ bool Scene::cache_acquire(CacheItem &item, uint32_t count)
         }
         cache_next_ = at + pages;
         item.page = static_cast<uint16_t>(at);
+        item.count = static_cast<uint16_t>(count);
         return true;
     }
     return false;
@@ -1659,6 +1660,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
     bool baking = false;
 #endif
     uint32_t points = mesh.count;
+    if (mesh.meshsets == 0 || mesh.materials == 0 || materials == nullptr) {
+        return;
+    }
     bool specular = (materials[0].flags & SA_MAT_SPECULAR) != 0;
     uint32_t pal = shade.palette & 7;
     float origin[3] = {w[3], w[7], w[11]};

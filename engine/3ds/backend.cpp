@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -88,6 +89,7 @@ uint64_t merged_batches;
 /* State binding remains citro3d's; only the fixed array-draw packet is
  * copied as one block after the first ordinary draw of a framebuffer. */
 extern "C" void C3Di_UpdateContext(void);
+extern "C" void C3Di_RenderQueueWaitDone(void);
 extern "C" int sa3ds_uniforms_unchanged;
 
 #include "touch_camera.hpp"
@@ -103,7 +105,11 @@ extern "C" int sa3ds_touch_read(int allowed, int *dx, int *dy, int *zoom)
     }
     orbit.active = true;
     orbit.lastFrame = osGetTime();
-    if (cancelOrbit) return 0;
+    if (cancelOrbit) {
+        orbit.dx = orbit.dy = orbit.zoom = 0;
+        orbit.reset = false;
+        return 0;
+    }
     *dx = orbit.dx * orbit.sensitivity * orbit.sx;
     *dy = orbit.dy * orbit.sensitivity * orbit.sy / 2;
     *zoom = orbit.zoom * orbit.sensitivity;
@@ -298,7 +304,7 @@ struct Backend {
     pc::Sound sound;
     bool sound_made = false;
     Thread audio = nullptr;
-    volatile bool audio_quit = false;
+    std::atomic<bool> audio_quit{false};
     LightEvent audio_due;
     ndspWaveBuf waves[AUDIO_BUFFERS];
     int16_t *wave_data = nullptr;
@@ -418,9 +424,15 @@ bool pvr_file(const void *data, uint32_t size, pc::Image &image)
     return pc::pvr_decode(bytes, at, image, why);
 }
 
+void flush_dying_textures(Backend &b, bool sync_gpu);
+
 /* a texture's place among the backend's */
 uint32_t keep_texture(Backend &b, const Texture &made, uint8_t alpha_kind)
 {
+    if (b.free_textures.empty() && !b.dying_textures.empty() && b.picture == nullptr &&
+        b.textures.size() >= b.textures.capacity()) {
+        flush_dying_textures(b, true);
+    }
     if (!b.free_textures.empty()) {
         uint32_t index = b.free_textures.back();
 
@@ -467,8 +479,9 @@ static bool dma_upload_vram(Backend &b, const uint8_t *src, uint8_t *dst, uint32
 
         memcpy(stage, src + off, n);
         GSPGPU_FlushDataCache(stage, n);
-        GX_RequestDma(static_cast<u32 *>(stage), reinterpret_cast<u32 *>(dst + off), n);
-        gspWaitForDMA();
+        C3D_SyncTextureCopy(static_cast<u32 *>(stage), 0, reinterpret_cast<u32 *>(dst + off), 0, n,
+                            GX_TRANSFER_RAW_COPY(1));
+        C3Di_RenderQueueWaitDone();
     }
     if (owned) {
         linearFree(stage);
@@ -523,10 +536,12 @@ void flush_dying_textures(Backend &b, bool sync_gpu)
         return;
     }
     if (sync_gpu) {
-        gspWaitForP3D();
+        C3Di_RenderQueueWaitDone();
     }
+    C3D_TexBind(0, nullptr);
     for (uint32_t index : b.dying_textures) {
         C3D_TexDelete(&b.textures[index - 1].tex);
+        b.textures[index - 1].tex.data = nullptr;
         b.textures[index - 1].live = false;
         b.textures[index - 1].burst_ok = 0;
         b.textures[index - 1].last_sample = UINT32_MAX;
@@ -581,8 +596,10 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
             texels_make16(image.rgba.data(), image.width, image.height, format,
                           stage, w, h, columns);
             GSPGPU_FlushDataCache(stage, bytes);
-            GX_RequestDma(reinterpret_cast<u32 *>(stage), static_cast<u32 *>(made.tex.data), bytes);
-            gspWaitForDMA();
+            C3D_SyncTextureCopy(reinterpret_cast<u32 *>(stage), 0,
+                                static_cast<u32 *>(made.tex.data), 0, bytes,
+                                GX_TRANSFER_RAW_COPY(1));
+            C3Di_RenderQueueWaitDone();
             linearFree(stage);
         } else {
             /* Linear RAM too fragmented for a full staging buffer: convert and
@@ -627,10 +644,11 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
                     }
                 }
                 GSPGPU_FlushDataCache(strip, strip_bytes);
-                GX_RequestDma(reinterpret_cast<u32 *>(strip),
-                              reinterpret_cast<u32 *>(static_cast<uint8_t *>(made.tex.data) + (size_t)gy_base * w * 2U),
-                              strip_bytes);
-                gspWaitForDMA();
+                C3D_SyncTextureCopy(reinterpret_cast<u32 *>(strip), 0,
+                                    reinterpret_cast<u32 *>(static_cast<uint8_t *>(made.tex.data) +
+                                                            (size_t)gy_base * w * 2U),
+                                    0, strip_bytes, GX_TRANSFER_RAW_COPY(1));
+                C3Di_RenderQueueWaitDone();
             }
             if (owned_strip) {
                 linearFree(strip);
@@ -979,6 +997,9 @@ void send_resident_uniforms(const Backend &b, const float *made, bool send_env)
             env[r].w = made[23 + r * 4];
         }
         if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
+            if (gpuCmdBufOffset + 34 > gpuCmdBufSize) {
+                return;
+            }
             GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
             GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
             return;
@@ -997,6 +1018,9 @@ void send_resident_uniforms(const Backend &b, const float *made, bool send_env)
         }
         dst[23] = 0;
         gpuCmdBufOffset += 24;
+        return;
+    }
+    if (gpuCmdBufOffset + (send_env ? 44U : 32U) > gpuCmdBufSize) {
         return;
     }
     if (b.lit_light == b.lit_place + 4) {
@@ -1018,6 +1042,9 @@ void send_resident_uniforms(const Backend &b, const float *made, bool send_env)
  * the lit shader's sel picks it, written as send_resident_uniforms writes */
 void send_resident_sel(const Backend &b, bool env)
 {
+    if (gpuCmdBufOffset + 8 > gpuCmdBufSize) {
+        return;
+    }
     C3D_FVec *sel = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_sel];
 
     sel->x = env ? 0.0F : 1.0F;
@@ -1296,8 +1323,6 @@ void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t coun
     if (gpuCmdBufOffset + 22 <= gpuCmdBufSize) {
         memcpy(gpuCmdBuf + gpuCmdBufOffset, packet, 22 * sizeof(uint32_t));
         gpuCmdBufOffset += 22;
-    } else {
-        GPUCMD_AddRawCommands(packet, 22);
     }
 }
 
@@ -1348,6 +1373,9 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
 
     for (size_t idx = 0; idx < placed.size(); idx++) {
         const Placed &p = placed[idx];
+        if (p.count == 0) {
+            continue;
+        }
         const pc::Batch &batch = *p.batch;
         const pc::State &s = batch.state;
         bool lit = (s.flags & pc::BATCH_RESIDENT) != 0;
@@ -1482,7 +1510,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         }
         if (gpuCmdBufOffset >= cmdbuf_limit) {
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
-            return;
+            break;
         }
         /* The descriptor is borrowed only while this draw updates context;
          * no pointer into the texture vector survives a resource change. */
@@ -1850,6 +1878,7 @@ const sa1_garden_view *garden_now()
 {
     int latest = garden_latest;
 
+    __sync_synchronize();
     return latest < 0 || garden_views[latest].garden < 0 ? nullptr : &garden_views[latest];
 }
 
@@ -2026,6 +2055,7 @@ const uint8_t *vmu_picture()
 {
     int latest = vmu_latest;
 
+    __sync_synchronize();
     return latest < 0 ? nullptr : vmu_pictures[latest];
 }
 
@@ -2139,8 +2169,11 @@ void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
 {
     int state = vmu_game_state;
 
+    __sync_synchronize();
     if (state == VMU_GAME_PLAYING) {
         int latest = vmu_game_latest;
+
+        __sync_synchronize();
         static const char *hint = "D-PAD, A, B   SELECT: MODE";
 
         vmu_panel(flat, text, 4.0F, MENU_BAR_H + 30.0F, latest < 0 ? nullptr : vmu_game_screens[latest]);
@@ -2203,7 +2236,8 @@ static bool deposit(int change)
     w.check=0x52494e47U ^ w.version ^ w.rings;
     FILE *file=fopen(wallets[w.version&1],"wb");
     if (!file) return false;
-    bool ok=fwrite(&w,sizeof w,1,file)==1;
+    bool ok=fwrite(&w,sizeof w,1,file)==1 && fflush(file)==0;
+    if (ok) fsync(fileno(file));
     if (fclose(file)!=0 || !ok) return false;
     serial=w.version;
     balance.store(next);
@@ -2338,8 +2372,10 @@ static void shop_page(std::vector<Corner> &flat, std::vector<Corner> &text)
             bottom_text(text,296-text_width(buf,2),y+11,2,c,buf);
         }
     }
+    unsigned fb = (unsigned)feedback.load();
     const char *msg=!nearby ? "VISIT THE CHAO BY THE ENTRANCE" :
-        buying && !feedback ? "THERE ARE A LOT OF GOOD ITEMS!" : replies[feedback.load()];
+        buying && !fb ? "THERE ARE A LOT OF GOOD ITEMS!" :
+        fb < (sizeof replies / sizeof replies[0]) ? replies[fb] : "";
     bottom_text(text,(320-text_width(msg,1))/2,195,1,MENU_WHITE,msg);
     bottom_text(text,70,218,1,MENU_GOLD,"D-PAD MOVE   A SELECT   B BACK");
 }
@@ -2469,7 +2505,14 @@ void draw_backdrop(Backend &b, uint32_t first)
  * the GPU never finished it: its batches, and the rows and camera its world
  * corners went through, which world_place replaces as the next picture
  * begins. the corners stay in b.corners until the next is placed */
+struct HangBatch {
+    uint32_t words[5];
+    uint8_t bytes[8];
+    uint16_t side[2];
+};
 std::vector<Placed> top, under;
+std::vector<HangBatch> hang_top, hang_under;
+std::atomic<bool> hang_ready{false};
 Backend *sent_by;
 uint32_t sent_corners;
 float sent_place[16], sent_camera[3], sent_slider;
@@ -2488,7 +2531,9 @@ void render(Backend &b)
     uint64_t begin_at = sa3ds_profile_tick();
     /* no wait for a vblank: the runner paces the game's frames itself */
     sa3ds_draw_step = 2;
-    C3D_FrameBegin(0);
+    if (!C3D_FrameBegin(0)) {
+        return;
+    }
     write_palette_texture(b);
     sa3ds_draw_step = 3;
     sa3ds_ticks_begin += sa3ds_profile_tick() - begin_at;
@@ -2876,11 +2921,15 @@ void render(Backend &b)
             menu_text.clear();
         }
         if (sent + menu_flat.size() + menu_text.size() <= most_corners) {
-            memcpy(&b.corners[sent], menu_flat.data(), menu_flat.size() * sizeof(Corner));
-            sent += menu_flat.size();
+            if (!menu_flat.empty()) {
+                memcpy(&b.corners[sent], menu_flat.data(), menu_flat.size() * sizeof(Corner));
+                sent += menu_flat.size();
+            }
             text_from = sent;
-            memcpy(&b.corners[sent], menu_text.data(), menu_text.size() * sizeof(Corner));
-            sent += menu_text.size();
+            if (!menu_text.empty()) {
+                memcpy(&b.corners[sent], menu_text.data(), menu_text.size() * sizeof(Corner));
+                sent += menu_text.size();
+            }
         } else {
             text_from = sent;
         }
@@ -2940,11 +2989,35 @@ void render(Backend &b)
     cmdbuf_peak = std::max(cmdbuf_peak, C3D_GetCmdBufUsage());
     sa3ds_ticks_parts[3] += sa3ds_profile_tick() - part_at;
     part_at = sa3ds_profile_tick();
+    hang_ready.store(false, std::memory_order_release);
+    hang_top.clear();
+    hang_under.clear();
+    auto snapshot_hang = [&](const std::vector<Placed> &src, std::vector<HangBatch> &dst) {
+        dst.reserve(src.size());
+        for (const Placed &p : src) {
+            const pc::State &s = p.batch->state;
+            HangBatch hb{{p.first, p.count, s.flags, s.texture, s.sample},
+                         {s.blend, s.src, s.dst, s.depth, s.depth_write, s.cull, 0xff, 0},
+                         {0, 0}};
+            if (s.texture != 0 && s.texture <= b.textures.size()) {
+                const C3D_Tex &t = b.textures[s.texture - 1].tex;
+
+                hb.bytes[6] = (uint8_t)t.fmt;
+                hb.side[0] = t.width;
+                hb.side[1] = t.height;
+            }
+            dst.push_back(hb);
+        }
+    };
+    snapshot_hang(top, hang_top);
+    snapshot_hang(under, hang_under);
     sent_by = &b;
     sent_corners = sent;
     memcpy(sent_place, b.world_place, sizeof sent_place);
     memcpy(sent_camera, b.camera, sizeof sent_camera);
     sent_slider = slider;
+    hang_ready.store(true, std::memory_order_release);
+    C3D_TexBind(0, nullptr);
     C3D_FrameEnd(0);
     sa3ds_ticks_parts[4] += sa3ds_profile_tick() - part_at;
     sa3ds_draw_step = 7;
@@ -2970,6 +3043,7 @@ sa_result sa::backend_create(sa_engine &engine)
     b->vram_stage = linearAlloc(VRAM_STAGE_BYTES);
     b->resources.resize(engine.desc.resources);
     b->textures.reserve(engine.desc.resources);
+    b->texture_alphas.reserve(engine.desc.resources);
     b->scene.open(SA_PC_BLEND_TRIANGLE);
     /* most of a picture's points stand as the last picture's did, the
      * stage's own above all: the scene gives those its corners again */
@@ -3008,6 +3082,9 @@ sa_result sa::backend_create(sa_engine &engine)
         b->right = C3D_RenderTargetCreate(SCREEN_H, SCREEN_W, GPU_RB_RGBA8,
                                           GPU_RB_DEPTH24_STENCIL8);
     }
+    if (b->target == nullptr || b->right == nullptr) {
+        return SA_ERR_FULL;
+    }
     fprintf(stderr, "engine: the top screen %s\n",
             top_flags == AA_DISPLAY_FLAGS ? "supersampled 2x1" : "without antialiasing");
     C3D_RenderTargetSetOutput(b->target, GFX_TOP, GFX_LEFT, top_flags);
@@ -3015,6 +3092,9 @@ sa_result sa::backend_create(sa_engine &engine)
     gfxSet3D(true);
     b->bottom = C3D_RenderTargetCreate(BOTTOM_H, BOTTOM_W, GPU_RB_RGBA8,
                                        GPU_RB_DEPTH24_STENCIL8);
+    if (b->bottom == nullptr) {
+        return SA_ERR_FULL;
+    }
     C3D_RenderTargetSetOutput(b->bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_FLAGS);
     /* the garden menu's letters (bottom_text) */
     market_load();
@@ -3036,6 +3116,9 @@ sa_result sa::backend_create(sa_engine &engine)
     }
     make_font();
     b->shader_dvlb = DVLB_ParseFile((u32 *)draw_v_shbin, draw_v_shbin_size);
+    if (b->shader_dvlb == nullptr) {
+        return SA_ERR_FULL;
+    }
     shaderProgramInit(&b->program);
     shaderProgramSetVsh(&b->program, &b->shader_dvlb->DVLE[0]);
     b->eye_uniform = shaderInstanceGetUniformLocation(b->program.vertexShader, "eye");
@@ -3054,21 +3137,21 @@ sa_result sa::backend_create(sa_engine &engine)
         return SA_ERR_FULL;
     }
     if (resident_corners != 0) {
-        /* Keep CPU-written resident corners in linear memory on Old 3DS:
-         * direct CPU writes to VRAM data-abort on physical Old 3DS (0x1F106808),
-         * and GX_RequestDma inside a frame stalls GSP/Azahar. New 3DS can use
-         * VRAM directly. Textures still spill to VRAM via C3D_TexInitVRAM when
-         * linear memory fills up (Mystic Ruins / train). */
-        b->lit = nullptr;
-        if (sa3ds_has_core2) {
-            b->lit = static_cast<pc::LitCorner *>(vramAlloc(resident_corners * sizeof(pc::LitCorner)));
-        }
-        lit_in_vram = b->lit != nullptr;
-        if (!lit_in_vram) {
-            b->lit = static_cast<pc::LitCorner *>(linearAlloc(resident_corners * sizeof(pc::LitCorner)));
-        }
+        /* Keep CPU-written resident corners in linear memory on both Old 3DS
+         * and New 3DS CIA builds: sa3ds.rsf maps VRAM read-only (:r), so
+         * direct CPU writes to VRAM data-abort on physical consoles. */
+        b->lit = static_cast<pc::LitCorner *>(linearAlloc(resident_corners * sizeof(pc::LitCorner)));
+        lit_in_vram = false;
         b->lit_dvlb = DVLB_ParseFile((u32 *)lit_v_shbin, lit_v_shbin_size);
         if (b->lit == nullptr || b->lit_dvlb == nullptr) {
+            resident_corners = 0;
+        } else if (C3D_TexInit(&b->palette_tex, 256, 8, GPU_RGBA8)) {
+            C3D_TexSetFilter(&b->palette_tex, GPU_NEAREST, GPU_NEAREST);
+            C3D_TexSetWrap(&b->palette_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+            memset(b->palette_tex.data, 0, 256 * 8 * 4);
+            C3D_TexFlush(&b->palette_tex);
+            b->palette_made = true;
+        } else {
             resident_corners = 0;
         }
     }
@@ -3312,7 +3395,11 @@ sa_result sa_storage_write(sa_engine *engine, const char *name,
         return SA_ERR_IO;
     }
     size_t put = fwrite(data, 1, bytes, file);
-    bool ok = fclose(file) == 0 && put == bytes;
+    bool ok = put == bytes && fflush(file) == 0;
+    if (ok) {
+        fsync(fileno(file));
+    }
+    ok = fclose(file) == 0 && ok;
 
     if (!ok) {
         remove(fresh.c_str());
@@ -3445,10 +3532,20 @@ uint32_t sa3ds_underruns(void)
 
 extern "C" void sa3ds_resident_sizes(sa_engine *engine, uint32_t out[2])
 {
-    out[0] = out[1] = 0;
-    if (engine != nullptr && *static_cast<Backend **>(engine->backend) != nullptr) {
-        backend(*engine).scene.resident_sizes(out[0], out[1]);
+    static uint32_t cached[2];
+
+    out[0] = cached[0];
+    out[1] = cached[1];
+    if (engine == nullptr || *static_cast<Backend **>(engine->backend) == nullptr) {
+        return;
     }
+    if (LightLock_TryLock(&sa3ds_engine_lock) != 0) {
+        return;
+    }
+    backend(*engine).scene.resident_sizes(cached[0], cached[1]);
+    LightLock_Unlock(&sa3ds_engine_lock);
+    out[0] = cached[0];
+    out[1] = cached[1];
 }
 
 extern "C" void sa3ds_resident_counts(uint64_t out[4])
@@ -3475,7 +3572,7 @@ void sa3ds_reuse(uint64_t *worked, uint64_t *reused)
  * height. then the corners as they went: x y z w u v, and a u32 color */
 void sa3ds_dump_hang(const char *path)
 {
-    if (sent_by == nullptr) {
+    if (!hang_ready.load(std::memory_order_acquire) || sent_by == nullptr) {
         return;
     }
     FILE *out = fopen(path, "wb");
@@ -3487,33 +3584,23 @@ void sa3ds_dump_hang(const char *path)
     u32 status = 0;
 
     GSPGPU_ReadHWRegs(0x400034, &status, 4);
-    uint32_t head[4] = {sent_corners, (uint32_t)top.size(), (uint32_t)under.size(), status};
+    uint32_t head[4] = {sent_corners, (uint32_t)hang_top.size(), (uint32_t)hang_under.size(), status};
 
     fwrite("SAHANG1", 1, 8, out);
     fwrite(head, 4, 4, out);
     fwrite(sent_place, 4, 16, out);
     fwrite(sent_camera, 4, 3, out);
     fwrite(&sent_slider, 4, 1, out);
-    for (const std::vector<Placed> *list : {&top, &under}) {
-        for (const Placed &p : *list) {
-            const pc::State &s = p.batch->state;
-            uint32_t words[5] = {p.first, p.count, s.flags, s.texture, s.sample};
-            uint8_t bytes[8] = {s.blend, s.src, s.dst, s.depth, s.depth_write, s.cull, 0xff, 0};
-            uint16_t side[2] = {0, 0};
-
-            if (s.texture != 0 && s.texture <= b.textures.size()) {
-                const C3D_Tex &t = b.textures[s.texture - 1].tex;
-
-                bytes[6] = (uint8_t)t.fmt;
-                side[0] = t.width;
-                side[1] = t.height;
-            }
-            fwrite(words, 4, 5, out);
-            fwrite(bytes, 1, 8, out);
-            fwrite(side, 2, 2, out);
+    for (const std::vector<HangBatch> *list : {&hang_top, &hang_under}) {
+        for (const HangBatch &hb : *list) {
+            fwrite(hb.words, 4, 5, out);
+            fwrite(hb.bytes, 1, 8, out);
+            fwrite(hb.side, 2, 2, out);
         }
     }
     fwrite(b.corners, sizeof(Corner), std::min(sent_corners, most_corners), out);
+    fflush(out);
+    fsync(fileno(out));
     fclose(out);
 }
 
@@ -3581,6 +3668,9 @@ void guard_mixing(Backend &b, uint64_t mixing_ticks)
     const float buffer_ticks = (float)AUDIO_FRAMES * SYSCLOCK_ARM11 / (float)b.sound.rate();
     uint64_t now = svcGetSystemTick();
 
+    if (mixing_ticks > static_cast<uint64_t>(4.0F * buffer_ticks)) {
+        mixing_ticks = static_cast<uint64_t>(4.0F * buffer_ticks);
+    }
     load += ((float)mixing_ticks / buffer_ticks - load) / 8.0F;
     if (!b.sound.effects_bypassed()) {
         if (load > EFFECTS_FULL) {
@@ -3605,19 +3695,15 @@ void guard_mixing(Backend &b, uint64_t mixing_ticks)
 
 static void set_stream_mix(int ch, uint32_t channels, bool mono, float gain)
 {
+    (void)channels;
+    (void)mono;
     float mix[12] = {};
 
-    if (channels == 2) {
-        if (mono) {
-            mix[0] = mix[1] = mix[2] = mix[3] = gain;
-        } else {
-            mix[0] = gain;
-            mix[3] = gain;
-        }
-    } else {
-        mix[0] = gain;
-        mix[1] = gain;
-    }
+    /* NDSP mix[0..3] are [Front Left, Front Right, Back Left, Back Right],
+     * not a 2x2 L/R matrix. Setting mix[0]=mix[1]=gain outputs both speakers
+     * cleanly under NDSP_OUTPUT_STEREO; mono folding happens in stream_pull. */
+    mix[0] = gain;
+    mix[1] = gain;
     ndspChnSetMix(ch, mix);
 }
 
@@ -3657,6 +3743,23 @@ static bool service_hw_streams(Backend &b)
 
         if (!info.playing || info.rate == 0 || info.channels == 0 || info.channels > 2) {
             if (b.stream_active[i]) {
+                if (info.ending && info.serial == b.stream_serial[i]) {
+                    /* Natural EOF: let already-queued NDSP lookahead buffers
+                     * finish playing instead of wiping up to 557 ms of voice/jingle. */
+                    bool draining = false;
+
+                    for (const ndspWaveBuf &w : b.stream_waves[i]) {
+                        if (w.status == NDSP_WBUF_QUEUED || w.status == NDSP_WBUF_PLAYING) {
+                            draining = true;
+                            break;
+                        }
+                    }
+                    if (draining) {
+                        continue;
+                    }
+                    b.stream_active[i] = false;
+                    continue;
+                }
                 ndspChnWaveBufClear(ch);
                 for (ndspWaveBuf &w : b.stream_waves[i]) {
                     w.status = NDSP_WBUF_FREE;
@@ -3726,7 +3829,7 @@ void audio_main(void *data)
                 FPSCR_RUNFAST);
     bool started = false;
 
-    while (!b.audio_quit) {
+    while (!b.audio_quit.load(std::memory_order_acquire)) {
         sa3ds_audio_busy = 1;
         uint32_t played = 0;
 
@@ -3738,7 +3841,7 @@ void audio_main(void *data)
         }
         started = true;
         refill_sfx_channel(b);
-        while (!b.audio_quit && service_hw_streams(b)) {
+        while (!b.audio_quit.load(std::memory_order_acquire) && service_hw_streams(b)) {
             refill_sfx_channel(b);
         }
         refill_sfx_channel(b);
@@ -3855,7 +3958,14 @@ void open_sound(Backend &b)
         fprintf(stderr, "engine: no thread for the sound\n");
         ndspSetCallback(nullptr, nullptr);
         ndspExit();
+        if (b.stream_wave_data != nullptr) {
+            linearFree(b.stream_wave_data);
+            b.stream_wave_data = nullptr;
+        }
+        b.hw_streams = false;
+        b.sound.set_streams_external(false);
         linearFree(b.wave_data);
+        b.wave_data = nullptr;
         b.sound.destroy();
         b.sound_made = false;
     }
@@ -3866,7 +3976,7 @@ void close_sound(Backend &b)
     if (!b.sound_made) {
         return;
     }
-    b.audio_quit = true;
+    b.audio_quit.store(true, std::memory_order_release);
     LightEvent_Signal(&b.audio_due);
     threadJoin(b.audio, U64_MAX);
     threadFree(b.audio);
@@ -3944,7 +4054,10 @@ sa_result sa_resource_create(sa_engine *engine, const sa_resource_desc *desc,
             return SA_ERR_INVALID;
         }
         memcpy(&head, desc->data, sizeof head);
-        if (head.width < 8 || head.height < 8 || head.width > 1024 || head.height > 1024 ||
+        if ((head.format != TEXELS_RGBA5551 && head.format != TEXELS_RGB565 &&
+             head.format != TEXELS_RGBA4 && head.format != TEXELS_ETC1 &&
+             head.format != TEXELS_ETC1A4) ||
+            head.width < 8 || head.height < 8 || head.width > 1024 || head.height > 1024 ||
             (head.width & (head.width - 1)) || (head.height & (head.height - 1)) ||
             desc->bytes < sizeof head + texels_bytes(head.width, head.height, head.format)) {
             return SA_ERR_INVALID;
@@ -4391,8 +4504,9 @@ bool sixty()
 
     if (last_tick != 0) {
         float all = (float)(now - last_tick);
-        float busy = all - (float)(wait - last_wait);
-        float draw = (float)(give - last_give);
+        float wait_dt = wait >= last_wait ? (float)(wait - last_wait) : 0.0F;
+        float busy = std::max(0.0F, std::min(all, all - wait_dt));
+        float draw = give >= last_give ? std::min(all, (float)(give - last_give)) : 0.0F;
 
         /* a load's frame, seconds long, says nothing of play's */
         if (all < 4.0F * frame) {

@@ -161,8 +161,23 @@ static void emit(uint16_t kind, void *record, uint32_t bytes, const void *tail,
         return;
     }
     if (need > records_room) {
-        records_room = need * 2;
-        records = realloc(records, records_room);
+        size_t next = need > records_room * 2 ? need + (64U << 10) : records_room * 2;
+        uint8_t *more;
+
+        if (next < need) {
+            next = need;
+        }
+        more = realloc(records, next);
+        if (more == NULL && next > need) {
+            next = need;
+            more = realloc(records, next);
+        }
+        if (more == NULL) {
+            records_refused++;
+            return;
+        }
+        records = more;
+        records_room = next;
     }
     records_most = need > records_most ? need : records_most;
     memcpy(record, &head, sizeof head);
@@ -689,10 +704,26 @@ void native_capture_mesh_snapshots(native_mesh_snapshot take)
  * keeps the bytes of the mesh its hash names, all of them within
  * OWN_SNAPSHOT_ROOM bytes. a memo the room can't take goes without one,
  * and hashes its model each draw */
+#ifdef SA_3DS
+#define OWN_SNAPSHOT_ROOM (512U * 1024U)
+#else
 #define OWN_SNAPSHOT_ROOM (1536U * 1024U)
+#endif
 static int own_snapshots;
 static uint8_t *own_bytes[MESH_MEMOS];
 static uint32_t own_size[MESH_MEMOS], own_room[MESH_MEMOS], own_total;
+
+static void own_snapshots_clear(void)
+{
+    for (uint32_t i = 0; i < MESH_MEMOS; i++) {
+        free(own_bytes[i]);
+        own_bytes[i] = NULL;
+        own_size[i] = 0;
+        own_room[i] = 0;
+    }
+    own_total = 0;
+    memset(mesh_memos, 0, sizeof mesh_memos);
+}
 
 static const uint8_t *own_snapshot_unused(uint32_t mesh, uint32_t *bytes)
 {
@@ -863,11 +894,23 @@ static uint32_t mesh_of(const NJS_MODEL *model)
             }
             /* a name the run lost goes as any new one does */
             (void)model_hash(model, sizes);
+            uint64_t out_bytes = model_bytes(model, sizes, NULL);
+
+            if (out_bytes > MESH_ROOM) {
+                uint32_t lost_slot = table_find(&meshes, meshes.named);
+
+                if (lost_slot < TABLE_SLOTS) {
+                    table_forget(&meshes, lost_slot);
+                }
+                records_refused++;
+                return SA_CAP_NONE;
+            }
             sa_cap_mesh again = {.mesh = id, .format = SA_MESH_NINJA_INLINE};
 
             emit(SA_CAP_MESH, &again, sizeof again, mesh_bytes,
                  (uint32_t)model_bytes(model, sizes, mesh_bytes));
             mesh_memos[memo].id = id;
+            mesh_memos[memo].slot = table_find(&meshes, meshes.named);
             return id;
         }
     }
@@ -992,6 +1035,11 @@ static uint32_t mesh_of(const NJS_MODEL *model)
             uint64_t out_bytes = model_bytes(model, sizes, NULL);
 
             if (out_bytes > MESH_ROOM) {
+                uint32_t lost_slot = table_find(&meshes, meshes.named);
+
+                if (lost_slot < TABLE_SLOTS) {
+                    table_forget(&meshes, lost_slot);
+                }
                 records_refused++;
                 return SA_CAP_NONE;
             }
@@ -2491,11 +2539,17 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
         return 0;
     }
     reads->mesh = meshes.named;
-    const NJS_MATERIAL *first =
-        &model->mats[model->meshsets->type_matId & MATERIAL_ID];
-    uint32_t first_flags = flags_as_drawn(state->attrs, first->attrflags);
-    uint32_t specular =
-        !(first_flags & NJD_FLAG_IGNORE_SPECULAR) && first->specular.color != 0;
+    uint32_t specular = 0;
+
+    if (model->nbMeshset != 0 && model->meshsets != NULL && model->mats != NULL &&
+        count > 0) {
+        const NJS_MATERIAL *first =
+            &model->mats[model->meshsets->type_matId & MATERIAL_ID];
+        uint32_t first_flags = flags_as_drawn(state->attrs, first->attrflags);
+
+        specular =
+            !(first_flags & NJD_FLAG_IGNORE_SPECULAR) && first->specular.color != 0;
+    }
     uint32_t list_id = 0;
     int list_cached = 0;
     uint32_t ml_slot = 0;
@@ -3689,6 +3743,9 @@ void native_land_released(void)
     memset(exact_heads, 0, sizeof exact_heads);
     memset(meshes.holds, 0, sizeof meshes.holds);
     memset(lists.holds, 0, sizeof lists.holds);
+    if (own_snapshots) {
+        own_snapshots_clear();
+    }
 }
 
 /* Ninja's attributes of a sprite, NJD_SPRITE_ANGLE to NJD_SPRITE_ALPHA, each
@@ -4344,6 +4401,16 @@ void sa1_picture_end(void)
         native_picture_sink(records, records_used);
     }
     records_used = 0;
+#ifdef SA_3DS
+    if (records_room > (512U << 10)) {
+        uint8_t *tight = realloc(records, 256U << 10);
+
+        if (tight != NULL) {
+            records = tight;
+            records_room = 256U << 10;
+        }
+    }
+#endif
     recording = recorded();
 }
 

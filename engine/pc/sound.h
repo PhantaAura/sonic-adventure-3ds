@@ -215,6 +215,7 @@ public:
     bool streams_external() const { return streams_external_; }
     struct StreamHwInfo {
         bool playing = false;
+        bool ending = false;
         bool mono = false;
         uint32_t rate = 0;
         uint32_t channels = 0;
@@ -245,11 +246,12 @@ private:
     void start_stream(uint32_t index, const uint8_t *data, uint32_t bytes);
     int32_t sample(Voice &voice, uint32_t at);
     int32_t loop_first(Voice &voice);
-    void voice_frame(Voice &voice, float &left, float &right);
+    void voice_frame(Voice &voice, float &left, float &right,
+                     const int16_t *cached_pcm = nullptr);
 #ifdef SA_3DS
     static constexpr uint32_t PCM_CACHE_SLOTS = 16;
     static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 32768;
-    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 393216;
+    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 262144;
     struct PcmCacheEntry {
         uint32_t start = 0;
         uint32_t loop_start = 0;

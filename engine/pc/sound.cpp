@@ -380,6 +380,20 @@ void Sound::destroy()
 {
 #ifdef SA_3DS
     pcm_cache_clear();
+    if (queue_ != nullptr) {
+        uint32_t head = head_.load(std::memory_order_relaxed);
+        uint32_t tail = tail_.load(std::memory_order_relaxed);
+
+        while (head != tail) {
+            Entry &e = queue_[head % QUEUE];
+
+            if (e.what == ENTRY_STREAM && e.file != nullptr) {
+                fclose(static_cast<FILE *>(e.file));
+                e.file = nullptr;
+            }
+            head++;
+        }
+    }
 #endif
     free(memory_);
     free(bytes_);
@@ -409,29 +423,45 @@ void Sound::stream_close(Stream &s)
 
 const uint8_t *Sound::stream_at(Stream &s, uint32_t at, uint32_t n)
 {
-    if (at + n > s.bytes) {
+    if (n > s.bytes || at > s.bytes - n) {
         return nullptr;
     }
 #ifdef SA_3DS
     if (s.file != nullptr &&
-        (at < s.window_at || at + n > s.window_at + s.window_bytes)) {
+        (at < s.window_at || n > s.window_bytes || at - s.window_at > s.window_bytes - n)) {
         FILE *file = static_cast<FILE *>(s.file);
-        /* Align reads to 4 KB blocks for faster SD/romfs transfers while
-         * keeping [at, at + n) inside the 64 KB window. */
-        uint32_t aligned = at & ~4095U;
-        if (at + n > aligned + STREAM_WINDOW) {
-            aligned = at;
-        }
         const uint32_t cur_end = s.window_at + s.window_bytes;
 
-        s.window_at = aligned;
-        s.window_bytes = 0;
-        if (aligned == cur_end && cur_end != 0) {
-            s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
-        } else if (fseek(file, static_cast<long>(s.base + aligned), SEEK_SET) == 0) {
-            s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
+        /* Sequential boundary straddle: preserve the <= (n-1) tail bytes and
+         * keep reading forward from cur_end with zero backward fseek. */
+        if (s.window_bytes > 0 && at >= s.window_at && at < cur_end &&
+            cur_end - at < n && n <= STREAM_WINDOW) {
+            const uint32_t keep = cur_end - at;
+            const uint32_t want = STREAM_WINDOW - keep;
+
+            memmove(s.data, s.data + (at - s.window_at), keep);
+            uint32_t got = static_cast<uint32_t>(fread(s.data + keep, 1, want, file));
+
+            s.window_at = at;
+            s.window_bytes = keep + got;
+        } else {
+            uint32_t aligned = at & ~4095U;
+
+            if (n > STREAM_WINDOW || at - aligned > STREAM_WINDOW - n) {
+                aligned = at;
+            }
+            const bool contiguous = s.window_bytes > 0 && aligned == cur_end;
+
+            s.window_at = aligned;
+            s.window_bytes = 0;
+            if (contiguous) {
+                s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
+            } else if (fseek(file, static_cast<long>(s.base + aligned), SEEK_SET) == 0) {
+                s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
+            }
         }
-        if (at < s.window_at || at + n > s.window_at + s.window_bytes) {
+        if (at < s.window_at || n > s.window_bytes ||
+            at - s.window_at > s.window_bytes - n) {
             return nullptr;
         }
     }
@@ -465,7 +495,7 @@ bool Sound::push(const Entry &entry, const void *data, uint32_t bytes)
     const sa_audio_bank *bank =
         entry.what == ENTRY_BANK ? &entry.bank : nullptr;
 
-    if (lost_.load(std::memory_order_relaxed) != 0 || queued >= QUEUE ||
+    if (lost_.load(std::memory_order_acquire) != 0 || queued >= QUEUE ||
         bytes > SOUND_BYTES) {
         lose(bank, 1);
         return false;
@@ -503,7 +533,7 @@ sa_result Sound::submit(const sa_audio_command *commands, uint32_t count)
     uint32_t queued = tail - head_.load(std::memory_order_acquire);
 
     if (count > QUEUE - queued ||
-        (count != 0 && lost_.load(std::memory_order_relaxed) != 0)) {
+        (count != 0 && lost_.load(std::memory_order_acquire) != 0)) {
         lose(nullptr, count);
         return SA_ERR_FULL;
     }
@@ -544,7 +574,7 @@ sa_result Sound::stream(uint32_t index, const void *data, uint32_t bytes)
 {
     Entry entry{};
 
-    if (index >= STREAMS || bytes > STREAM_BYTES || data == nullptr) {
+    if (index >= STREAMS || bytes > STREAM_BYTES || bytes > SOUND_BYTES || data == nullptr) {
         return SA_ERR_INVALID;
     }
     entry.what = ENTRY_STREAM;
@@ -682,6 +712,8 @@ void Sound::drain()
             case SA_AUDIO_STREAM_STOP:
                 if (id < STREAMS) {
                     streams_[id].playing = false;
+                    streams_[id].ending = false;
+                    stream_close(streams_[id]);
                 }
                 break;
             case SA_AUDIO_STREAM_VOLUME:
@@ -731,7 +763,7 @@ void Sound::drain()
      * drain then silences again */
     if (lost != 0) {
         silence();
-        lost_.compare_exchange_strong(lost, 0, std::memory_order_relaxed);
+        lost_.compare_exchange_strong(lost, 0, std::memory_order_acq_rel);
     }
 }
 
@@ -750,6 +782,8 @@ void Sound::silence()
     active_voice_count_ = 0;
     for (uint32_t i = 0; i < STREAMS; i++) {
         streams_[i].playing = false;
+        streams_[i].ending = false;
+        stream_close(streams_[i]);
         wait_[i] = 0;
     }
     for (uint32_t word = 0; word < BANKS / 64; word++) {
@@ -1249,7 +1283,8 @@ inline bool nonzero(double d)
     return (bits << 1) != 0;
 }
 
-void Sound::voice_frame(Voice &v, float &left, float &right)
+void Sound::voice_frame(Voice &v, float &left, float &right,
+                        const int16_t *cached_pcm)
 {
     /* the position past the loop's end, by its whole part: the end is a
      * whole sample, so the two tests agree */
@@ -1279,7 +1314,10 @@ void Sound::voice_frame(Voice &v, float &left, float &right)
     double frac = v.position - at;
     int32_t a, b;
 
-    if (at + 1 < v.loop_end && v.format == FORMAT_ADPCM && v.decoded > at + 1) {
+    if (cached_pcm != nullptr && at < v.loop_end) {
+        a = cached_pcm[at];
+        b = cached_pcm[at + 1];
+    } else if (at + 1 < v.loop_end && v.format == FORMAT_ADPCM && v.decoded > at + 1) {
         /* sample's answer where the decoder already stands past at + 1 */
         b = at + 2 == v.decoded ? v.value : v.previous;
         a = v.previous;
@@ -1400,7 +1438,8 @@ void Sound::start_stream(uint32_t index, const uint8_t *data, uint32_t bytes)
     float a = sqrtf(2.0F) - cosf(6.283185307F * static_cast<float>(cutoff) /
                                  static_cast<float>(s.rate));
     float b = sqrtf(2.0F) - 1.0F;
-    float c = (a - sqrtf((a + b) * (a - b))) / b;
+    float disc = (a + b) * (a - b);
+    float c = (a - sqrtf(disc > 0.0F ? disc : 0.0F)) / b;
 
     s.k0 = static_cast<int16_t>(c * 8192.0F);
     s.k1 = static_cast<int16_t>(-(c * c * 4096.0F));
@@ -1437,6 +1476,10 @@ bool Sound::stream_decode(Stream &s)
         } else {
             memcpy(s.history, s.loop_history, sizeof s.history);
         }
+    }
+    if (s.channels == 0 || s.offset > s.bytes ||
+        block > (UINT32_MAX - s.offset) / (s.channels * ADX_BLOCK)) {
+        return false;
     }
     for (uint32_t ch = 0; ch < s.channels; ch++) {
         uint32_t at = s.offset + (block * s.channels + ch) * ADX_BLOCK;
@@ -2274,7 +2317,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
             for (uint32_t k = run_count; k < count && v.on; k++) {
                 float fl = 0.0F, fr = 0.0F;
 
-                voice_frame(v, fl, fr);
+                voice_frame(v, fl, fr, cached_pcm);
                 left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
                 right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
             }
@@ -2285,7 +2328,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
         for (uint32_t k = 0; k < count && v.on; k++) {
             float fl = 0.0F, fr = 0.0F;
 
-            voice_frame(v, fl, fr);
+            voice_frame(v, fl, fr, cached_pcm);
             left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
             right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
         }
@@ -2714,7 +2757,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
     for (uint32_t k = fast_n; k < count && v.on; k++) {
         float fl = 0.0F, fr = 0.0F;
 
-        voice_frame(v, fl, fr);
+        voice_frame(v, fl, fr, cached_pcm);
         left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
         right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
     }
@@ -2891,11 +2934,12 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
                 stream_block(s, left, right, n);
             }
         }
-        uint32_t *out32 = reinterpret_cast<uint32_t *>(out + 2 * f);
         for (uint32_t k = 0; k < n; k++) {
             uint32_t lo = static_cast<uint16_t>(clamp16(left[k] >> OUT_SHIFT));
             uint32_t hi = static_cast<uint16_t>(clamp16(right[k] >> OUT_SHIFT));
-            out32[k] = lo | (hi << 16);
+            uint32_t pair = lo | (hi << 16);
+
+            memcpy(out + 2 * (f + k), &pair, sizeof pair);
         }
         sa3ds_mix_frames += n;
         f += n;
@@ -2914,6 +2958,7 @@ Sound::StreamHwInfo Sound::stream_hw_info(uint32_t index) const
     const Stream &s = streams_[index];
 
     info.playing = s.playing;
+    info.ending = s.ending;
     info.mono = mono_;
     info.rate = s.rate;
     info.channels = s.channels;
@@ -2946,6 +2991,8 @@ uint32_t Sound::stream_pull(uint32_t index, int16_t *out, uint32_t frames)
             if (s.lead < 0.0) {
                 s.lead = 0.0;
             }
+        } else {
+            s.lead = 0.0;
         }
     }
     while (written < frames) {
@@ -2956,6 +3003,7 @@ uint32_t Sound::stream_pull(uint32_t index, int16_t *out, uint32_t frames)
         if (!s.loops && s.next >= s.samples) {
             s.playing = false;
             s.ending = true;
+            stream_close(s);
             break;
         }
         if (s.block_at == ~0U || s.next < s.block_at ||
@@ -2963,6 +3011,7 @@ uint32_t Sound::stream_pull(uint32_t index, int16_t *out, uint32_t frames)
             if (!stream_decode(s)) {
                 s.playing = false;
                 s.ending = true;
+                stream_close(s);
                 break;
             }
         }
@@ -2983,9 +3032,18 @@ uint32_t Sound::stream_pull(uint32_t index, int16_t *out, uint32_t frames)
             const int16_t *__restrict b1 = s.block[1] + in_blk;
             int16_t *__restrict dst = out + written * 2;
 
-            for (uint32_t k = 0; k < chunk; k++) {
-                dst[k * 2] = b0[k];
-                dst[k * 2 + 1] = b1[k];
+            if (mono_) {
+                for (uint32_t k = 0; k < chunk; k++) {
+                    int16_t m = static_cast<int16_t>(
+                        clamp16(static_cast<int32_t>(b0[k]) + static_cast<int32_t>(b1[k])));
+                    dst[k * 2] = m;
+                    dst[k * 2 + 1] = m;
+                }
+            } else {
+                for (uint32_t k = 0; k < chunk; k++) {
+                    dst[k * 2] = b0[k];
+                    dst[k * 2 + 1] = b1[k];
+                }
             }
         } else {
             memcpy(out + written, s.block[0] + in_blk, chunk * sizeof(int16_t));

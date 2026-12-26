@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <3ds.h>
 
@@ -88,6 +89,9 @@ void native_report(const char *why)
     fprintf(stderr, "sa1: %s after %lu vsyncs: ", why, native_vsyncs);
     native_report_state(stderr);
     fflush(stderr);
+    if (log_file) {
+        fsync(fileno(log_file));
+    }
 }
 
 static void end_run(const char *why, int status) __attribute__((noreturn));
@@ -475,17 +479,67 @@ static const char *fault_kind(ERRF_ExceptionType type)
     }
 }
 
+static void fault_hex(char *dst, uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+
+    for (int i = 7; i >= 0; i--) {
+        dst[i] = hex[v & 15];
+        v >>= 4;
+    }
+}
+
+static void fault_write_str(int fd, const char *s)
+{
+    size_t len = 0;
+
+    while (s[len] != '\0') {
+        len++;
+    }
+    if (len > 0) {
+        (void)write(fd, s, len);
+    }
+}
+
 static void fault(ERRF_ExceptionInfo *info, CpuRegisters *regs)
 {
-    native_log("sa1: %s at pc %08lx, address %08lx, lr %08lx, sp %08lx",
-               fault_kind(info->type), (unsigned long)regs->pc,
-               (unsigned long)info->far, (unsigned long)regs->lr,
-               (unsigned long)regs->sp);
-    for (int i = 0; i < 13; i++) {
-        native_log("  r%d %08lx", i, (unsigned long)regs->r[i]);
+    /* Lock-free raw write()+fsync() so faults never deadlock on newlib stdio
+     * locks held by another thread and always commit to SDMC before exit. */
+    int fd = log_file ? fileno(log_file) : -1;
+
+    if (fd >= 0) {
+        char buf[160];
+        const char *kind = fault_kind(info->type);
+
+        fault_write_str(fd, "sa1: ");
+        fault_write_str(fd, kind);
+        memcpy(buf, " at pc 00000000, address 00000000, lr 00000000, sp 00000000\n", 60);
+        fault_hex(buf + 7, regs->pc);
+        fault_hex(buf + 25, info->far);
+        fault_hex(buf + 38, regs->lr);
+        fault_hex(buf + 51, regs->sp);
+        (void)write(fd, buf, 60);
+        for (int i = 0; i < 13; i++) {
+            char rbuf[20];
+            int p = 0;
+
+            rbuf[p++] = ' ';
+            rbuf[p++] = ' ';
+            rbuf[p++] = 'r';
+            if (i >= 10) {
+                rbuf[p++] = '1';
+                rbuf[p++] = (char)('0' + (i - 10));
+            } else {
+                rbuf[p++] = (char)('0' + i);
+            }
+            rbuf[p++] = ' ';
+            fault_hex(rbuf + p, regs->r[i]);
+            p += 8;
+            rbuf[p++] = '\n';
+            (void)write(fd, rbuf, (size_t)p);
+        }
+        fsync(fd);
     }
-    native_report("stopped");
-    fflush(NULL);
     svcExitProcess();
 }
 
@@ -518,6 +572,7 @@ static void refuse(const char *words)
         gfxSwapBuffers();
         gspWaitForVBlank();
     }
+    romfsExit();
     gfxExit();
     exit(2);
 }

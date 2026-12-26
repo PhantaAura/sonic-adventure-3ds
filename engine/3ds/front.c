@@ -67,11 +67,13 @@ volatile int sa3ds_texture_step, sa3ds_audio_busy;
 
 /* the drawing's thread, and the picture handed to it */
 LightLock sa3ds_engine_lock;
-static Thread drawing;
+static Thread drawing, watchdog;
 static LightEvent drawn, due;
 static uint8_t *picture;
 static size_t picture_bytes, picture_room;
-static volatile int drawing_quit, quit_asked;
+static volatile int drawing_quit, drawing_suspended, quit_asked;
+static aptHookCookie drawing_apt_cookie;
+static volatile int watchdog_quit;
 /* settings.txt's "thread 1" asks for the drawing's thread, on the New 3DS's
  * third core, and "thread 0" refuses it. without either a console draws on
  * the third core, and Azahar, which runs that core far slower than the
@@ -123,7 +125,14 @@ void native_play_close(void)
     }
     fprintf(stderr, "sa1: %lu pictures, %lu refused\n", (unsigned long)pictures,
             (unsigned long)refused);
+    if (watchdog) {
+        watchdog_quit = 1;
+        threadJoin(watchdog, U64_MAX);
+        threadFree(watchdog);
+        watchdog = NULL;
+    }
     if (drawing) {
+        aptUnhook(&drawing_apt_cookie);
         LightEvent_Wait(&drawn);
         drawing_quit = 1;
         LightEvent_Signal(&due);
@@ -131,6 +140,10 @@ void native_play_close(void)
         threadFree(drawing);
         drawing = NULL;
     }
+    free(picture);
+    picture = NULL;
+    picture_room = 0;
+    picture_bytes = 0;
     sa_pc_client_report(client);
     sa1_names_report();
     sa_3ds_close(engine);
@@ -213,11 +226,19 @@ static void give_picture(const uint8_t *records, size_t bytes)
             uint8_t *more = realloc(picture, bytes);
 
             if (!more) {
+                native_log("sa3ds: picture buffer OOM (%lu bytes)", (unsigned long)bytes);
                 LightEvent_Signal(&drawn);
                 return;
             }
             picture = more;
             picture_room = bytes;
+        } else if (picture_room > (512U << 10) && bytes <= (256U << 10)) {
+            uint8_t *tight = realloc(picture, 256U << 10);
+
+            if (tight) {
+                picture = tight;
+                picture_room = 256U << 10;
+            }
         }
         memcpy(picture, records, bytes);
         picture_bytes = bytes;
@@ -225,6 +246,26 @@ static void give_picture(const uint8_t *records, size_t bytes)
     }
     if (quit_asked) {
         syBtExit();
+    }
+}
+
+/* Quiesce Core 1 before citro3d's C3Di_AptEventHook runs C3D_FrameSync and
+ * GSPGPU_ReleaseRight on HOME / Sleep / Close. aptHook prepends (LIFO), so
+ * hooking after C3D_Init guarantees this runs first. */
+static void drawing_apt_hook(APT_HookType hook, void *param)
+{
+    (void)param;
+    if (!drawing) {
+        return;
+    }
+    if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP || hook == APTHOOK_ONEXIT) {
+        if (!drawing_suspended) {
+            drawing_suspended = 1;
+            LightEvent_Wait(&drawn);
+            LightEvent_Signal(&drawn);
+        }
+    } else if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
+        drawing_suspended = 0;
     }
 }
 
@@ -247,6 +288,8 @@ static void open_drawing(void)
     }
     if (drawing == NULL) {
         sa3ds_drawing_thread = 0;
+    } else {
+        aptHook(&drawing_apt_cookie, drawing_apt_hook, NULL);
     }
     native_log("sa1: drawing on %s", !drawing    ? "the game's thread"
                                      : core == 2 ? "the third core"
@@ -324,7 +367,6 @@ static void wait_vsync(void)
  * the disc file last opened, again every WATCH_AGAIN seconds while it lasts */
 #define WATCH_STALL 3
 #define WATCH_AGAIN 10
-static Thread watchdog;
 
 static void watchdog_main(void *unused)
 {
@@ -341,18 +383,21 @@ static void watchdog_main(void *unused)
     unsigned long seen = native_vsyncs, stalled = 0;
 
     (void)unused;
-    for (;;) {
-        svcSleepThread(500000000LL);
-        if (sa3ds_route_paused || native_vsyncs != seen) {
+    while (!watchdog_quit) {
+        svcSleepThread(250000000LL);
+        if (watchdog_quit) {
+            break;
+        }
+        if (sa3ds_route_paused || drawing_suspended || native_vsyncs != seen) {
             seen = native_vsyncs;
             stalled = 0;
             continue;
         }
         stalled++;
-        if (stalled == WATCH_STALL * 2 || (stalled > WATCH_STALL * 2 && stalled % (WATCH_AGAIN * 2) == 0)) {
+        if (stalled == WATCH_STALL * 4 || (stalled > WATCH_STALL * 4 && stalled % (WATCH_AGAIN * 4) == 0)) {
             native_log("sa3ds: no vsync for %lu s at vsync %lu, game_mode %d: the game's thread %s, "
                        "the drawing's thread %s after %lu pictures, the drawing %s, the last file opened %s",
-                       stalled / 2, seen, game_mode, phases[game_phase],
+                       stalled / 4, seen, game_mode, phases[game_phase],
                        drawing ? (drawing_busy ? "drawing" : "waiting") : "absent",
                        drawing_records, steps[sa3ds_draw_step & 7], native_last_opened);
             native_log("sa3ds: the record in hand of kind %lu, %lu records taken, a texture's load at %s, "
@@ -361,7 +406,7 @@ static void watchdog_main(void *unused)
                        texture_steps[(unsigned)sa3ds_texture_step % 6],
                        sa3ds_audio_busy ? "mixing" : "waiting");
             /* the picture the GPU stopped on, once, where it stopped there */
-            if (stalled == WATCH_STALL * 2 && (sa3ds_draw_step & 7) == 2) {
+            if (stalled == WATCH_STALL * 4 && (sa3ds_draw_step & 7) == 2) {
                 extern void sa3ds_dump_hang(const char *path);
 
                 sa3ds_dump_hang("sdmc:/sa3ds/hang.bin");
@@ -376,12 +421,13 @@ static void open_watchdog(void)
     s32 priority = 0x30;
 
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+    watchdog_quit = 0;
     watchdog = NULL;
     if (sa3ds_has_core2) {
-        watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 2, true);
+        watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 2, false);
     }
     if (watchdog == NULL) {
-        watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 1, true);
+        watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 1, false);
     }
 }
 

@@ -40,8 +40,6 @@ sa_handle Client::make(uint32_t kind, uint32_t format,
         return SA_NULL;
     }
     totals.created++;
-    held += desc.bytes;
-    totals.held_most = std::max(totals.held_most, held);
 #ifdef SA_3DS
     /* the 3DS's backend copies a texture into the GPU's memory as it is
      * made, and reads none of its bytes after: they go now, and the handle's
@@ -50,6 +48,8 @@ sa_handle Client::make(uint32_t kind, uint32_t format,
         bytes = std::vector<uint8_t>();
     }
 #endif
+    held += static_cast<uint32_t>(bytes.size());
+    totals.held_most = std::max(totals.held_most, held);
     lent[handle] = std::move(bytes);
     totals.lent_most =
         std::max(totals.lent_most, static_cast<uint32_t>(lent.size()));
@@ -67,7 +67,9 @@ void Client::release(sa_handle &handle)
         failures["sa_resource_release gave " + std::to_string(result)]++;
     }
     totals.released++;
+#ifndef SA_3DS
     stale.push_back(handle);
+#endif
     handle = SA_NULL;
 }
 
@@ -236,12 +238,22 @@ sa_handle Client::texture(uint32_t id)
     /* a texture of the disc's index comes ready from the pack: no PVM to
      * read and decompress, no PVR to decode and no texels to convert */
     if (!t.tried && t.texels.empty() && gpu_pack != nullptr) {
-        uint64_t began = sa3ds_tick();
+        int place = pvrs.find(t.global_index, t.name, t.file);
+        bool in_pack = place >= 0 && static_cast<size_t>(place) < gpu_bytes.size() &&
+                       ((gpu_bytes[place] & 0x80000000u) != 0 ||
+                        gpu_bytes[place] >= sizeof(sa_gpu_texels));
 
-        t.handle = packed_texture(pvrs.find(t.global_index, t.name, t.file));
-        t.tried = t.handle != SA_NULL;
-        sa3ds_load.textures += sa3ds_tick() - began;
-        sa3ds_load.textures_made++;
+        if (in_pack) {
+            uint64_t began = sa3ds_tick();
+
+            t.handle = packed_texture(place);
+            /* If the texture existed in the pack and GPU allocation failed
+             * (SA_ERR_FULL), mark tried so we don't cascade into pvrs.load()
+             * and allocate 4-7 MB of PVM/RGBA on the Old 3DS heap. */
+            t.tried = true;
+            sa3ds_load.textures += sa3ds_tick() - began;
+            sa3ds_load.textures_made++;
+        }
     }
 #endif
     if (!t.tried) {
@@ -267,6 +279,9 @@ sa_handle Client::texture(uint32_t id)
         } else {
             failures[why]++;
         }
+#ifdef SA_3DS
+        std::vector<uint8_t>().swap(t.texels);
+#endif
     }
     if (t.handle != SA_NULL) {
         slot.id = id;
@@ -447,6 +462,13 @@ void Client::try_stale()
  * hasn't had it. age_meshes counts its mesh as drawn by the latest picture */
 void Client::part(const sa_draw &d)
 {
+#ifdef SA_3DS
+    /* sa_scene_part() is a no-op on 3DS: pre-warm stage textures/materials
+     * during the load screen to avoid mid-stage hitches, but skip eager mesh
+     * conversion so off-screen stage geometry doesn't bloat Old 3DS heap. */
+    (void)materials(d.materials);
+    return;
+#endif
     Mesh *m = nullptr;
 
     if (!mesh(d.mesh, m)) {
@@ -595,6 +617,12 @@ void Client::free_one(const sa_cap_life &life)
             names.meshes.erase(found);
         }
     }
+#ifdef SA_3DS
+    /* On 3DS, sa_resource_release retires synchronously: drain retired lent[]
+     * buffers immediately so stage-unload SA_CAP_FREE bursts reclaim heap
+     * before the next stage's SA_CAP_SCENE allocates. */
+    events();
+#endif
 }
 
 static void most(uint32_t &most, size_t now)
@@ -870,6 +898,9 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
         break;
     }
     case SA_CAP_SCENE: {
+#ifdef SA_3DS
+        events();
+#endif
         sa_scene s;
         memcpy(&s, body, sizeof s);
         s.head = {SA_REC_SCENE, sizeof s};
@@ -910,6 +941,9 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
         if (sa_scene_ended(engine, s.scene) != SA_OK) {
             scenes.refused++;
         }
+#ifdef SA_3DS
+        events();
+#endif
         break;
     }
     case SA_REC_VIEW:
@@ -1022,24 +1056,31 @@ sa_handle Client::packed_texture(int place)
     if (gpu_bytes[place] & 0x80000000u) {
         auto entry = std::lower_bound(ui_entries.begin(), ui_entries.end(), (uint32_t)place,
             [](const auto &e, uint32_t key) { return e.place < key; });
-        std::vector<uint8_t> data(entry->bytes);
-        if (!fseek(ui_pack, entry->offset, SEEK_SET) &&
-            fread(data.data(), 1, data.size(), ui_pack) == data.size()) {
-            sa_gpu_texels h;
-            memcpy(&h, data.data(), sizeof h);
-            if (h.width == texels_side(h.width) && h.height == texels_side(h.height) &&
-                h.format >= TEXELS_RGBA5551 && h.format <= TEXELS_RGBA4 &&
-                sizeof h + texels_bytes(h.width, h.height, h.format) == data.size()) {
-                return make(SA_KIND_TEXTURE, SA_FORMAT_GPU, std::move(data));
+        if (ui_pack != nullptr && entry != ui_entries.end() &&
+            entry->place == (uint32_t)place && entry->bytes >= sizeof(sa_gpu_texels)) {
+            std::vector<uint8_t> data(entry->bytes);
+            if (!fseek(ui_pack, entry->offset, SEEK_SET) &&
+                fread(data.data(), 1, data.size(), ui_pack) == data.size()) {
+                sa_gpu_texels h;
+                memcpy(&h, data.data(), sizeof h);
+                if (h.width == texels_side(h.width) && h.height == texels_side(h.height) &&
+                    h.format >= TEXELS_RGBA5551 && h.format <= TEXELS_RGBA4 &&
+                    sizeof h + texels_bytes(h.width, h.height, h.format) == data.size()) {
+                    return make(SA_KIND_TEXTURE, SA_FORMAT_GPU, std::move(data));
+                }
             }
         }
         gpu_bytes[place] &= 0x7fffffffu;
+        if (gpu_bytes[place] < sizeof(sa_gpu_texels)) {
+            return SA_NULL;
+        }
     }
     constexpr uint32_t WINDOW = 128U << 10;
     const uint32_t at = gpu_offsets[place], size = gpu_bytes[place];
 
     sa3ds_texture_step = 1;
-    if (at < gpu_window_at || at + size > gpu_window_at + gpu_window.size()) {
+    if (at < gpu_window_at || size > gpu_window.size() ||
+        at - gpu_window_at > gpu_window.size() - size) {
         gpu_window.resize(std::max(WINDOW, size));
         gpu_window_at = at;
         size_t got = 0;
