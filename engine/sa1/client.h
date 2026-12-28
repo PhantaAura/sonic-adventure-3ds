@@ -173,6 +173,9 @@ public:
     uint32_t shade_seen_count = 0;
     uint32_t last_shade_id = SA_CAP_NONE;
     std::vector<sa_point> tri_scratch;
+#ifdef SA_3DS
+    std::vector<uint32_t> scene_mat_preload;
+#endif
     void clear_caches();
     bool in_scene = false; /* between SA_CAP_SCENE and SA_CAP_SCENE_END */
     Scenes scenes;

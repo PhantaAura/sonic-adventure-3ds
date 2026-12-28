@@ -75,6 +75,7 @@ uint64_t sa3ds_ticks_meshes;
 volatile uint64_t sa3ds_ticks_audio;
 extern "C" int sa3ds_drawing_thread;
 extern "C" int sa3ds_has_core2;
+extern "C" volatile int sa3ds_bottom_dirty;
 /* the lock the drawing's thread holds, which a storage call from the game's
  * thread takes too (front.c) */
 extern "C" LightLock sa3ds_engine_lock;
@@ -149,9 +150,10 @@ uint32_t most_corners = MOST_CORNERS_NEW;
  * "resident 1" turns it on. with it, an Old 3DS's frame places fewer corners
  * of its own */
 constexpr uint32_t RESIDENT_CORNERS_NEW = 1U << 17;
-/* 65536 of 28 bytes: 98304 left too little linear memory for the textures
- * Emerald Coast loads as its hotel comes into view */
-constexpr uint32_t RESIDENT_CORNERS_OLD = 1U << 16;
+/* 98304 of 28 bytes (2.625 MB): with VRAM-first static textures reclaiming
+ * ~3.5 MB of linear memory, Old 3DS holds 50% more resident corners with
+ * generous linear RAM headroom. */
+constexpr uint32_t RESIDENT_CORNERS_OLD = 98304U;
 /* the frame's own corners still carry every blend, sprite and draw the
  * resident area can't: with resident lighting on, Emerald Coast's busiest
  * picture held 22194 with its blend list, and 16384 cut Sonic's face and the
@@ -281,7 +283,9 @@ struct Backend {
     std::vector<uint8_t> texture_alphas;
     std::vector<uint32_t> free_textures;
     std::vector<uint32_t> dying_textures;
-    void *vram_stage = nullptr; /* persistent 16 KB linear buffer for VRAM DMA fallback */
+    void *vram_stage = nullptr; /* persistent 128 KB linear staging ring for batched VRAM DMA */
+    uint32_t vram_stage_used = 0;
+    uint32_t vram_pending_copies = 0;
     pc::Scene scene;
     sa::Arena *picture = nullptr;
     sa_shade shades[256];
@@ -448,28 +452,59 @@ uint32_t keep_texture(Backend &b, const Texture &made, uint8_t alpha_kind)
     return (uint32_t)b.textures.size();
 }
 
-static constexpr uint32_t VRAM_STAGE_BYTES = 16384U;
+static constexpr uint32_t VRAM_STAGE_BYTES = 131072U;
+static constexpr uint32_t VRAM_HEADROOM_BYTES = 512U << 10;
+/* 64x64 ETC1 is exactly 2048 bytes: include all >= 64x64 compressed world
+ * textures in VRAM-first placement, batched through the 128 KB staging ring. */
+static constexpr uint32_t VRAM_PREFER_MIN_BYTES = 2048U;
+static constexpr uint32_t VRAM_MAX_PENDING_COPIES = 16U;
+
+static void vram_stage_flush(Backend &b)
+{
+    if (b.vram_pending_copies != 0) {
+        C3Di_RenderQueueWaitDone();
+        b.vram_stage_used = 0;
+        b.vram_pending_copies = 0;
+    }
+}
 
 static bool dma_upload_vram(Backend &b, const uint8_t *src, uint8_t *dst, uint32_t bytes)
 {
-    uint32_t chunk = std::min<uint32_t>(bytes, VRAM_STAGE_BYTES);
-    void *stage = b.vram_stage;
-    bool owned = false;
+    if (b.vram_stage != nullptr) {
+        for (uint32_t off = 0; off < bytes; ) {
+            uint32_t n = std::min<uint32_t>(VRAM_STAGE_BYTES, bytes - off);
+            uint32_t aligned_n = (n + 15U) & ~15U;
 
-    if (stage == nullptr) {
-        while (chunk >= 1024U) {
-            stage = linearAlloc(chunk);
-            if (stage != nullptr) {
-                owned = true;
-                break;
+            if (b.vram_stage_used + aligned_n > VRAM_STAGE_BYTES ||
+                b.vram_pending_copies >= VRAM_MAX_PENDING_COPIES) {
+                vram_stage_flush(b);
             }
-            chunk >>= 1;
+            uint8_t *slot = static_cast<uint8_t *>(b.vram_stage) + b.vram_stage_used;
+
+            memcpy(slot, src + off, n);
+            GSPGPU_FlushDataCache(slot, n);
+            C3D_SyncTextureCopy(reinterpret_cast<u32 *>(slot), 0,
+                                reinterpret_cast<u32 *>(dst + off), 0, n,
+                                GX_TRANSFER_RAW_COPY(1));
+            b.vram_stage_used += aligned_n;
+            b.vram_pending_copies++;
+            off += n;
         }
-        if (stage == nullptr && bytes < 1024U) {
-            stage = linearAlloc(bytes);
-            chunk = bytes;
-            owned = (stage != nullptr);
+        return true;
+    }
+    uint32_t chunk = std::min<uint32_t>(bytes, 16384U);
+    void *stage = nullptr;
+
+    while (chunk >= 1024U) {
+        stage = linearAlloc(chunk);
+        if (stage != nullptr) {
+            break;
         }
+        chunk >>= 1;
+    }
+    if (stage == nullptr && bytes < 1024U) {
+        stage = linearAlloc(bytes);
+        chunk = bytes;
     }
     if (stage == nullptr) {
         return false;
@@ -483,9 +518,7 @@ static bool dma_upload_vram(Backend &b, const uint8_t *src, uint8_t *dst, uint32
                             GX_TRANSFER_RAW_COPY(1));
         C3Di_RenderQueueWaitDone();
     }
-    if (owned) {
-        linearFree(stage);
-    }
+    linearFree(stage);
     return true;
 }
 
@@ -537,6 +570,10 @@ void flush_dying_textures(Backend &b, bool sync_gpu)
     }
     if (sync_gpu) {
         C3Di_RenderQueueWaitDone();
+        b.vram_stage_used = 0;
+        b.vram_pending_copies = 0;
+    } else {
+        vram_stage_flush(b);
     }
     C3D_TexBind(0, nullptr);
     for (uint32_t index : b.dying_textures) {
@@ -552,9 +589,19 @@ void flush_dying_textures(Backend &b, bool sync_gpu)
 }
 
 static bool alloc_texture_mem(Backend &b, C3D_Tex &tex, uint16_t w, uint16_t h,
-                              GPU_TEXCOLOR fmt, bool &in_vram)
+                              GPU_TEXCOLOR fmt, bool &in_vram, uint32_t bytes,
+                              bool prefer_vram)
 {
     in_vram = false;
+    /* Place immutable stage textures (>= 2 KB) in idle VRAM first while keeping
+     * 512 KB VRAM headroom: relieves PICA200 <-> ARM11 FCRAM bus contention and
+     * frees ~3.5 MB of linear RAM on Old 3DS. */
+    if (prefer_vram && bytes >= VRAM_PREFER_MIN_BYTES &&
+        vramSpaceFree() >= bytes + VRAM_HEADROOM_BYTES &&
+        C3D_TexInitVRAM(&tex, w, h, fmt)) {
+        in_vram = true;
+        return true;
+    }
     if (C3D_TexInit(&tex, w, h, fmt)) {
         return true;
     }
@@ -563,6 +610,12 @@ static bool alloc_texture_mem(Backend &b, C3D_Tex &tex, uint16_t w, uint16_t h,
      * spilling to VRAM (where a DMA staging buffer still needs linear RAM). */
     if (!b.dying_textures.empty() && b.picture == nullptr) {
         flush_dying_textures(b, true);
+        if (prefer_vram && bytes >= VRAM_PREFER_MIN_BYTES &&
+            vramSpaceFree() >= bytes + VRAM_HEADROOM_BYTES &&
+            C3D_TexInitVRAM(&tex, w, h, fmt)) {
+            in_vram = true;
+            return true;
+        }
         if (C3D_TexInit(&tex, w, h, fmt)) {
             return true;
         }
@@ -585,7 +638,8 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
     Texture made;
     bool in_vram = false;
 
-    if (!alloc_texture_mem(b, made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format, in_vram)) {
+    if (!alloc_texture_mem(b, made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format, in_vram,
+                           w * h * 2U, false)) {
         return false;
     }
     if (in_vram) {
@@ -607,6 +661,7 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
             static const TexelsMorton morton;
             uint32_t strip_bytes = w * 8U * 2U;
             bool owned_strip = false;
+            vram_stage_flush(b);
             uint16_t *strip = strip_bytes <= VRAM_STAGE_BYTES
                                   ? static_cast<uint16_t *>(b.vram_stage)
                                   : nullptr;
@@ -674,7 +729,8 @@ bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, 
     uint32_t bytes = texels_bytes(head.width, head.height, head.format);
 
     sa3ds_texture_step = 3;
-    if (!alloc_texture_mem(b, made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format, in_vram)) {
+    if (!alloc_texture_mem(b, made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format,
+                           in_vram, bytes, true)) {
         return false;
     }
     sa3ds_texture_step = 4;
@@ -1534,10 +1590,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         sa3ds_bound_texture = nullptr;
         sa3ds_bound_texture_commands = nullptr;
         batch_counts[0]++;
-        /* Burst consecutive world textured draws (both placed and same-world
-         * resident, each with its own self-calibrated command tail so citro3d's
-         * exact texture-status + unit-1 palette words are preserved). */
-        if (!(s.flags & pc::BATCH_SCREEN) && textured && packet_ready &&
+        /* Burst consecutive textured draws (placed world, 2D screen/menu/HUD,
+         * and same-world resident, each with its own self-calibrated command
+         * tail so citro3d's exact texture-status + unit-1 palette words are
+         * preserved). STATE_FLAGS_MASK includes BATCH_SCREEN so screen and
+         * world draws never mix inside a burst. */
+        if (textured && packet_ready &&
             p.count != 0 && p.count % 3 == 0) {
             bool &b_ready = lit ? lit_burst_prefix_ready : burst_prefix_ready;
             uint32_t &b_w1 = lit ? lit_burst_tex_w1 : burst_tex_w1;
@@ -2529,6 +2587,8 @@ void render(Backend &b)
     b.scene.uniform(u);
     world_place(b, u.view);
     uint64_t begin_at = sa3ds_profile_tick();
+    /* Finish any batched VRAM texture DMA copies before beginning the GPU frame. */
+    vram_stage_flush(b);
     /* no wait for a vblank: the runner paces the game's frames itself */
     sa3ds_draw_step = 2;
     if (!C3D_FrameBegin(0)) {
@@ -2713,10 +2773,10 @@ void render(Backend &b)
                       positions_bounded, uv_bounded);
             }
             /* a batch of the last one's state whose corners follow its own
-             * joins its draw */
+             * joins its draw (including consecutive same-state 2D sprites) */
             if (!top.empty() && top.back().first + top.back().count == sent &&
-                batch.count % 3 == 0 && !screen &&
-                !(top.back().batch->state.flags & (pc::BATCH_RESIDENT | pc::BATCH_SCREEN)) &&
+                batch.count % 3 == 0 &&
+                !(top.back().batch->state.flags & pc::BATCH_RESIDENT) &&
                 same_state_words(top.back().batch->state, batch.state)) {
                 top.back().count += batch.count;
                 merged_batches++;
@@ -2905,33 +2965,58 @@ void render(Backend &b)
             sent += vert_cnt;
         }
     }
-    uint32_t drop = sent;
+    /* Static bottom-screen dirty-skip (MKWii 3DS / MK7 style): during gameplay
+     * outside Chao Garden (with HUD on top screen), the CAMERA / SWIPE backdrop
+     * never changes. Once 3 frames have populated both LCD double buffers, skip
+     * rebuilding vertices, clearing b.bottom, drawing it, and transferring it
+     * until state changes, HOME/sleep resumes, or a periodic 60-frame refresh. */
+    static uint32_t bottom_static_frames = 0;
+    static bool last_bottom_orbit = false;
+    static bool last_bottom_vmu = false;
+    const bool vmu_on = native_vmu_show_on() != 0;
+    const bool bottom_static_eligible =
+        under.empty() && !sa3ds_hud_bottom && garden_now() == nullptr;
+    if (!bottom_static_eligible || sa3ds_bottom_dirty ||
+        orbit.enabled != last_bottom_orbit || vmu_on != last_bottom_vmu) {
+        bottom_static_frames = 0;
+        sa3ds_bottom_dirty = 0;
+        last_bottom_orbit = orbit.enabled;
+        last_bottom_vmu = vmu_on;
+    }
+    const bool draw_bottom = !bottom_static_eligible || bottom_static_frames < 3U ||
+                             (bottom_static_frames % 60U) == 0U;
+    if (bottom_static_eligible) {
+        bottom_static_frames++;
+    }
 
-    sent = backdrop(b, sent);
-    /* the VMU, or a garden's menu, over the backdrop, where the HUD stays on
-     * the top screen: its flat rectangles, then its letters */
+    uint32_t drop = sent;
     uint32_t vmu_from = sent, text_from = sent;
     static std::vector<Corner> menu_flat, menu_text;
 
-    menu_flat.clear();
-    menu_text.clear();
-    if (!sa3ds_hud_bottom && native_vmu_show_on()) {
-        bottom_menu(menu_flat, menu_text);
-        if (!font_made) {
-            menu_text.clear();
-        }
-        if (sent + menu_flat.size() + menu_text.size() <= most_corners) {
-            if (!menu_flat.empty()) {
-                memcpy(&b.corners[sent], menu_flat.data(), menu_flat.size() * sizeof(Corner));
-                sent += menu_flat.size();
+    if (draw_bottom) {
+        sent = backdrop(b, sent);
+        vmu_from = sent;
+        text_from = sent;
+        menu_flat.clear();
+        menu_text.clear();
+        if (!sa3ds_hud_bottom && vmu_on) {
+            bottom_menu(menu_flat, menu_text);
+            if (!font_made) {
+                menu_text.clear();
             }
-            text_from = sent;
-            if (!menu_text.empty()) {
-                memcpy(&b.corners[sent], menu_text.data(), menu_text.size() * sizeof(Corner));
-                sent += menu_text.size();
+            if (sent + menu_flat.size() + menu_text.size() <= most_corners) {
+                if (!menu_flat.empty()) {
+                    memcpy(&b.corners[sent], menu_flat.data(), menu_flat.size() * sizeof(Corner));
+                    sent += menu_flat.size();
+                }
+                text_from = sent;
+                if (!menu_text.empty()) {
+                    memcpy(&b.corners[sent], menu_text.data(), menu_text.size() * sizeof(Corner));
+                    sent += menu_text.size();
+                }
+            } else {
+                text_from = sent;
             }
-        } else {
-            text_from = sent;
         }
     }
     sa3ds_ticks_parts[1] += sa3ds_profile_tick() - part_at;
@@ -2965,26 +3050,28 @@ void render(Backend &b)
         draw_batches(b, top, eyes == 2 ? separation : 0.0F, true);
     }
     /* the bottom screen: its backdrop, and over it the HUD in play */
-    C3D_RenderTargetClear(b.bottom, C3D_CLEAR_ALL, 0x000000ff, 0);
-    C3D_FrameDrawOn(b.bottom);
-    C3D_CullFace(GPU_CULL_NONE);
-    if (vmu_from > drop) {
-        draw_backdrop(b, drop);
+    if (draw_bottom) {
+        C3D_RenderTargetClear(b.bottom, C3D_CLEAR_ALL, 0x000000ff, 0);
+        C3D_FrameDrawOn(b.bottom);
+        C3D_CullFace(GPU_CULL_NONE);
+        if (vmu_from > drop) {
+            draw_backdrop(b, drop);
+        }
+        if (text_from > vmu_from) {
+            /* the backdrop's state draws the menu's flat rectangles too */
+            C3D_DrawArrays(GPU_TRIANGLES, (int)vmu_from, (int)(text_from - vmu_from));
+        }
+        if (sent > text_from) {
+            /* its letters: the font's alpha over what lies under them */
+            C3D_TexBind(0, &font_tex);
+            combine(0, true);
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                           GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+            C3D_DrawArrays(GPU_TRIANGLES, (int)text_from, (int)(sent - text_from));
+        }
+        sa3ds_draw_step = 5;
+        draw_batches(b, under, 0.0F, false);
     }
-    if (text_from > vmu_from) {
-        /* the backdrop's state draws the menu's flat rectangles too */
-        C3D_DrawArrays(GPU_TRIANGLES, (int)vmu_from, (int)(text_from - vmu_from));
-    }
-    if (sent > text_from) {
-        /* its letters: the font's alpha over what lies under them */
-        C3D_TexBind(0, &font_tex);
-        combine(0, true);
-        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
-                       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-        C3D_DrawArrays(GPU_TRIANGLES, (int)text_from, (int)(sent - text_from));
-    }
-    sa3ds_draw_step = 5;
-    draw_batches(b, under, 0.0F, false);
     sa3ds_draw_step = 6;
     cmdbuf_peak = std::max(cmdbuf_peak, C3D_GetCmdBufUsage());
     sa3ds_ticks_parts[3] += sa3ds_profile_tick() - part_at;
@@ -3719,12 +3806,18 @@ static void refill_sfx_channel(Backend &b)
         mixing = svcGetSystemTick() - mixing;
         sa3ds_ticks_audio += mixing;
         guard_mixing(b, mixing);
-        for (uint32_t i = 0; i < AUDIO_FRAMES * 2; i++) {
-            int v = wave.data_pcm16[i] < 0 ? -wave.data_pcm16[i] : wave.data_pcm16[i];
+        int peak = static_cast<int>(sa_3ds_audio_peak);
+        const int16_t *samples = wave.data_pcm16;
 
-            sa_3ds_audio_peak = v > (int)sa_3ds_audio_peak ? (uint32_t)v
-                                                           : sa_3ds_audio_peak;
+        for (uint32_t i = 0; i < AUDIO_FRAMES * 2; i++) {
+            int s = samples[i];
+            int v = s < 0 ? -s : s;
+
+            if (v > peak) {
+                peak = v;
+            }
         }
+        sa_3ds_audio_peak = static_cast<uint32_t>(peak);
         DSP_FlushDataCache(wave.data_pcm16, AUDIO_FRAMES * 4);
         ndspChnWaveBufAdd(0, &wave);
     }
@@ -4640,6 +4733,7 @@ void sa_3ds_close(sa_engine *engine)
             (unsigned long)b.pictures, (unsigned long)b.refused);
     vmu_game_stop(VMU_GAME_OFF);
     close_sound(b);
+    vram_stage_flush(b);
     if (b.vram_stage != nullptr) {
         linearFree(b.vram_stage);
         b.vram_stage = nullptr;

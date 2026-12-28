@@ -104,6 +104,7 @@ static uint32_t
 
 static struct task *sa1_step_task;
 void (*native_picture_sink)(const uint8_t *records, size_t bytes);
+void (*native_picture_swap)(uint8_t **records, size_t *room, size_t bytes);
 
 /* the game's statics the adapter reads, by the names the program keeps for
  * them (native.h). sa1_statics_find sets every one or none, so a static found
@@ -4397,7 +4398,9 @@ void sa1_picture_end(void)
         fwrite(records, 1, records_used, capture);
         fflush(capture);
     }
-    if (native_picture_sink && records_used) {
+    if (native_picture_swap && records_used) {
+        native_picture_swap(&records, &records_room, records_used);
+    } else if (native_picture_sink && records_used) {
         native_picture_sink(records, records_used);
     }
     records_used = 0;

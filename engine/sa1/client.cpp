@@ -463,10 +463,10 @@ void Client::try_stale()
 void Client::part(const sa_draw &d)
 {
 #ifdef SA_3DS
-    /* sa_scene_part() is a no-op on 3DS: pre-warm stage textures/materials
-     * during the load screen to avoid mid-stage hitches, but skip eager mesh
-     * conversion so off-screen stage geometry doesn't bloat Old 3DS heap. */
-    (void)materials(d.materials);
+    /* sa_scene_part() is a no-op on 3DS: defer material/texture pre-warming
+     * until SA_CAP_SCENE_END so textures are streamed in ascending
+     * textures.gpu file-offset order instead of random RomFS seeks. */
+    scene_mat_preload.push_back(d.materials);
     return;
 #endif
     Mesh *m = nullptr;
@@ -900,6 +900,7 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_CAP_SCENE: {
 #ifdef SA_3DS
         events();
+        scene_mat_preload.clear();
 #endif
         sa_scene s;
         memcpy(&s, body, sizeof s);
@@ -927,6 +928,73 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_CAP_SCENE_END: {
         sa_cap_scene_end e;
         memcpy(&e, body, sizeof e);
+#ifdef SA_3DS
+        if (!scene_mat_preload.empty()) {
+            std::sort(scene_mat_preload.begin(), scene_mat_preload.end());
+            scene_mat_preload.erase(
+                std::unique(scene_mat_preload.begin(), scene_mat_preload.end()),
+                scene_mat_preload.end());
+            if (gpu_pack != nullptr) {
+                struct TexPreload {
+                    uint32_t offset;
+                    uint32_t id;
+                };
+                std::vector<TexPreload> tex_order;
+                std::vector<uint32_t> seen_tex;
+
+                for (uint32_t mat_id : scene_mat_preload) {
+                    auto found = names.material_lists.find(mat_id);
+
+                    if (found == names.material_lists.end() ||
+                        found->second.handle != SA_NULL) {
+                        continue;
+                    }
+                    for (const sa_cap_material &c : found->second.materials) {
+                        if (c.flags & SA_MAT_TEXTURE) {
+                            seen_tex.push_back(c.texture);
+                        }
+                    }
+                }
+                std::sort(seen_tex.begin(), seen_tex.end());
+                seen_tex.erase(std::unique(seen_tex.begin(), seen_tex.end()),
+                               seen_tex.end());
+                tex_order.reserve(seen_tex.size());
+                for (uint32_t tid : seen_tex) {
+                    auto tfound = names.textures.find(tid);
+
+                    if (tfound == names.textures.end() || tfound->second.tried) {
+                        continue;
+                    }
+                    uint32_t off = UINT32_MAX;
+
+                    if (tfound->second.texels.empty()) {
+                        int place = pvrs.find(tfound->second.global_index,
+                                              tfound->second.name,
+                                              tfound->second.file);
+
+                        if (place >= 0 &&
+                            static_cast<size_t>(place) < gpu_offsets.size() &&
+                            (gpu_bytes[place] & 0x80000000u) == 0) {
+                            off = gpu_offsets[place];
+                        }
+                    }
+                    tex_order.push_back({off, tid});
+                }
+                std::sort(tex_order.begin(), tex_order.end(),
+                          [](const TexPreload &a, const TexPreload &b) {
+                              return a.offset < b.offset;
+                          });
+                for (const TexPreload &tp : tex_order) {
+                    (void)texture(tp.id);
+                }
+            }
+            for (uint32_t mat_id : scene_mat_preload) {
+                (void)materials(mat_id);
+            }
+            scene_mat_preload.clear();
+            scene_mat_preload.shrink_to_fit();
+        }
+#endif
         in_scene = false;
         scenes.lost += e.lost;
         if (sa_scene_end(engine) != SA_OK) {
@@ -942,6 +1010,7 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
             scenes.refused++;
         }
 #ifdef SA_3DS
+        scene_mat_preload.clear();
         events();
 #endif
         break;

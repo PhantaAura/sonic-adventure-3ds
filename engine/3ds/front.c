@@ -72,6 +72,7 @@ static LightEvent drawn, due;
 static uint8_t *picture;
 static size_t picture_bytes, picture_room;
 static volatile int drawing_quit, drawing_suspended, quit_asked;
+volatile int sa3ds_bottom_dirty = 1;
 static aptHookCookie drawing_apt_cookie;
 static volatile int watchdog_quit;
 /* settings.txt's "thread 1" asks for the drawing's thread, on the New 3DS's
@@ -249,6 +250,44 @@ static void give_picture(const uint8_t *records, size_t bytes)
     }
 }
 
+/* Zero-copy handoff for the threaded 3DS path: swap the capture buffer pointer
+ * with Core 1's picture buffer under drawn/due, avoiding a 440 KB/frame memcpy
+ * that thrashes ARM11's 16 KB L1D cache. */
+static void swap_picture(uint8_t **records, size_t *room, size_t bytes)
+{
+    {
+        static struct sa1_garden_view view;
+
+        sa1_garden_snapshot(&view);
+        sa3ds_garden_publish(&view);
+    }
+    if (!drawing) {
+        draw_picture(*records, bytes);
+    } else {
+        uint64_t waited = svcGetSystemTick();
+
+        game_phase = GAME_WAITING_DRAWING;
+        LightEvent_Wait(&drawn);
+        game_phase = GAME_WORKING;
+        waited = svcGetSystemTick() - waited;
+        sa3ds_ticks_wait += waited;
+        sa3ds_ticks_wait_ever += waited;
+
+        uint8_t *old_pic = picture;
+        size_t old_room = picture_room;
+
+        picture = *records;
+        picture_room = *room;
+        picture_bytes = bytes;
+        *records = old_pic;
+        *room = old_room;
+        LightEvent_Signal(&due);
+    }
+    if (quit_asked) {
+        syBtExit();
+    }
+}
+
 /* Quiesce Core 1 before citro3d's C3Di_AptEventHook runs C3D_FrameSync and
  * GSPGPU_ReleaseRight on HOME / Sleep / Close. aptHook prepends (LIFO), so
  * hooking after C3D_Init guarantees this runs first. */
@@ -266,6 +305,7 @@ static void drawing_apt_hook(APT_HookType hook, void *param)
         }
     } else if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
         drawing_suspended = 0;
+        sa3ds_bottom_dirty = 1;
     }
 }
 
@@ -553,6 +593,9 @@ void native_play_open(const char *disc, int recorded)
         native_capture_mesh_snapshots(mesh_snapshot);
     }
     native_picture_sink = give_picture;
+    if (drawing) {
+        native_picture_swap = swap_picture;
+    }
     native_pace = wait_vsync;
     /* a script of keys gives the pad in place of the buttons */
     if (!native_scripted) {
