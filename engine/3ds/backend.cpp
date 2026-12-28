@@ -322,6 +322,21 @@ struct Backend {
     bool stream_active[STREAM_HW_COUNT] = {};
     float stream_gain[STREAM_HW_COUNT] = {};
     bool stream_mono[STREAM_HW_COUNT] = {};
+    /* Hardware NDSP channels 3..23 for cached-PCM AICA voices (using a
+     * dedicated 512 KB linear pool allocated once at open_sound so audio_main
+     * NEVER calls libctru's non-thread-safe linearAlloc/linearFree while
+     * Core 1 allocates/frees GPU textures). */
+    bool hw_voices = false;
+    uint8_t *hw_pcm_pool = nullptr;
+    ndspWaveBuf hw_voice_waves[pc::Sound::HW_VOICES][2] = {};
+    bool hw_voice_active[pc::Sound::HW_VOICES] = {};
+    uint64_t hw_voice_age[pc::Sound::HW_VOICES] = {};
+    const int16_t *hw_voice_pcm[pc::Sound::HW_VOICES] = {};
+    float hw_voice_rate[pc::Sound::HW_VOICES] = {};
+    float hw_voice_left[pc::Sound::HW_VOICES] = {};
+    float hw_voice_right[pc::Sound::HW_VOICES] = {};
+    bool hw_voice_filtered[pc::Sound::HW_VOICES] = {};
+    int hw_voice_filter_at[pc::Sound::HW_VOICES] = {};
 };
 
 void open_sound(Backend &b);
@@ -3794,6 +3809,182 @@ static void set_stream_mix(int ch, uint32_t channels, bool mono, float gain)
     ndspChnSetMix(ch, mix);
 }
 
+constexpr uint32_t HW_PCM_BLOCK_SHIFT = 12; /* 4 KB blocks */
+constexpr uint32_t HW_PCM_BLOCK_BYTES = 1U << HW_PCM_BLOCK_SHIFT;
+constexpr uint32_t HW_PCM_BLOCKS = 128; /* 512 KB dedicated linear pool */
+constexpr uint32_t HW_PCM_POOL_BYTES = HW_PCM_BLOCKS * HW_PCM_BLOCK_BYTES;
+
+static uint8_t *hw_pcm_base = nullptr;
+static uint8_t hw_pcm_used[HW_PCM_BLOCKS] = {};
+static uint8_t hw_pcm_span[HW_PCM_BLOCKS] = {};
+
+static void *hw_pcm_pool_alloc(size_t bytes)
+{
+    if (hw_pcm_base == nullptr || bytes == 0) {
+        return nullptr;
+    }
+    uint32_t need = static_cast<uint32_t>((bytes + HW_PCM_BLOCK_BYTES - 1U) >> HW_PCM_BLOCK_SHIFT);
+
+    if (need == 0 || need > HW_PCM_BLOCKS) {
+        return nullptr;
+    }
+    uint32_t run = 0;
+
+    for (uint32_t i = 0; i < HW_PCM_BLOCKS; i++) {
+        if (!hw_pcm_used[i]) {
+            if (++run == need) {
+                uint32_t start = i + 1U - need;
+
+                for (uint32_t j = start; j <= i; j++) {
+                    hw_pcm_used[j] = 1;
+                }
+                hw_pcm_span[start] = static_cast<uint8_t>(need);
+                return hw_pcm_base + (start << HW_PCM_BLOCK_SHIFT);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return nullptr;
+}
+
+static void hw_pcm_pool_free(void *ptr)
+{
+    if (ptr == nullptr || hw_pcm_base == nullptr) {
+        return;
+    }
+    const auto *p = static_cast<const uint8_t *>(ptr);
+
+    if (p < hw_pcm_base || p >= hw_pcm_base + HW_PCM_POOL_BYTES) {
+        return;
+    }
+    uint32_t start = static_cast<uint32_t>(p - hw_pcm_base) >> HW_PCM_BLOCK_SHIFT;
+    uint32_t span = hw_pcm_span[start];
+
+    hw_pcm_span[start] = 0;
+    for (uint32_t j = 0; j < span && start + j < HW_PCM_BLOCKS; j++) {
+        hw_pcm_used[start + j] = 0;
+    }
+}
+
+static void ndsp_flush_pcm(const void *ptr, size_t bytes)
+{
+    DSP_FlushDataCache(const_cast<void *>(ptr), bytes);
+}
+
+static void service_hw_voices(Backend &b)
+{
+    if (!b.hw_voices) {
+        return;
+    }
+    pc::Sound::VoiceHwInfo snaps[pc::Sound::HW_VOICES];
+
+    b.sound.hw_voice_snapshot(snaps);
+    for (uint32_t i = 0; i < pc::Sound::HW_VOICES; i++) {
+        const int ch = static_cast<int>(3U + i);
+        const pc::Sound::VoiceHwInfo &s = snaps[i];
+
+        if (!s.active || s.pcm == nullptr || s.loop_end <= s.start_pos) {
+            if (b.hw_voice_active[i]) {
+                ndspChnWaveBufClear(ch);
+                b.hw_voice_active[i] = false;
+                b.hw_voice_age[i] = 0;
+                b.hw_voice_pcm[i] = nullptr;
+            }
+            continue;
+        }
+        if (!b.hw_voice_active[i] || b.hw_voice_age[i] != s.age ||
+            b.hw_voice_pcm[i] != s.pcm) {
+            if (b.hw_voice_active[i]) {
+                ndspChnWaveBufClear(ch);
+            }
+            ndspChnReset(ch);
+            ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
+            ndspChnSetFormat(ch, NDSP_FORMAT_MONO_PCM16);
+            ndspChnSetRate(ch, s.rate);
+            float mix[12] = {};
+
+            mix[0] = s.left;
+            mix[1] = s.right;
+            ndspChnSetMix(ch, mix);
+            if (s.filtered &&
+                ndspChnIirBiquadSetParamsCustomFilter(ch, 1.0F, -s.fb1, s.fb2,
+                                                      s.fg, 0.0F, 0.0F)) {
+                ndspChnIirBiquadSetEnable(ch, true);
+                b.hw_voice_filtered[i] = true;
+                b.hw_voice_filter_at[i] = s.filter_at;
+            } else {
+                ndspChnIirBiquadSetEnable(ch, false);
+                b.hw_voice_filtered[i] = false;
+                b.hw_voice_filter_at[i] = -1;
+            }
+            memset(b.hw_voice_waves[i], 0, sizeof b.hw_voice_waves[i]);
+            if (s.loops && s.loop_end > s.loop_start) {
+                if (s.start_pos < s.loop_start) {
+                    b.hw_voice_waves[i][0].data_pcm16 = const_cast<int16_t *>(s.pcm + s.start_pos);
+                    b.hw_voice_waves[i][0].nsamples = s.loop_start - s.start_pos;
+                    b.hw_voice_waves[i][0].looping = false;
+                    b.hw_voice_waves[i][0].status = NDSP_WBUF_FREE;
+                    ndspChnWaveBufAdd(ch, &b.hw_voice_waves[i][0]);
+                } else if (s.start_pos > s.loop_start) {
+                    b.hw_voice_waves[i][0].data_pcm16 = const_cast<int16_t *>(s.pcm + s.start_pos);
+                    b.hw_voice_waves[i][0].nsamples = s.loop_end - s.start_pos;
+                    b.hw_voice_waves[i][0].looping = false;
+                    b.hw_voice_waves[i][0].status = NDSP_WBUF_FREE;
+                    ndspChnWaveBufAdd(ch, &b.hw_voice_waves[i][0]);
+                }
+                b.hw_voice_waves[i][1].data_pcm16 = const_cast<int16_t *>(s.pcm + s.loop_start);
+                b.hw_voice_waves[i][1].nsamples = s.loop_end - s.loop_start;
+                b.hw_voice_waves[i][1].looping = true;
+                b.hw_voice_waves[i][1].status = NDSP_WBUF_FREE;
+                ndspChnWaveBufAdd(ch, &b.hw_voice_waves[i][1]);
+            } else {
+                b.hw_voice_waves[i][0].data_pcm16 = const_cast<int16_t *>(s.pcm + s.start_pos);
+                b.hw_voice_waves[i][0].nsamples = s.loop_end - s.start_pos;
+                b.hw_voice_waves[i][0].looping = false;
+                b.hw_voice_waves[i][0].status = NDSP_WBUF_FREE;
+                ndspChnWaveBufAdd(ch, &b.hw_voice_waves[i][0]);
+            }
+            b.hw_voice_active[i] = true;
+            b.hw_voice_age[i] = s.age;
+            b.hw_voice_pcm[i] = s.pcm;
+            b.hw_voice_rate[i] = s.rate;
+            b.hw_voice_left[i] = s.left;
+            b.hw_voice_right[i] = s.right;
+        } else {
+            if (fabsf(s.rate - b.hw_voice_rate[i]) > 0.5F) {
+                ndspChnSetRate(ch, s.rate);
+                b.hw_voice_rate[i] = s.rate;
+            }
+            if (fabsf(s.left - b.hw_voice_left[i]) > 0.0005F ||
+                fabsf(s.right - b.hw_voice_right[i]) > 0.0005F) {
+                float mix[12] = {};
+
+                mix[0] = s.left;
+                mix[1] = s.right;
+                ndspChnSetMix(ch, mix);
+                b.hw_voice_left[i] = s.left;
+                b.hw_voice_right[i] = s.right;
+            }
+            if (s.filtered) {
+                if (!b.hw_voice_filtered[i] || s.filter_at != b.hw_voice_filter_at[i]) {
+                    if (ndspChnIirBiquadSetParamsCustomFilter(ch, 1.0F, -s.fb1, s.fb2,
+                                                              s.fg, 0.0F, 0.0F)) {
+                        ndspChnIirBiquadSetEnable(ch, true);
+                        b.hw_voice_filtered[i] = true;
+                        b.hw_voice_filter_at[i] = s.filter_at;
+                    }
+                }
+            } else if (b.hw_voice_filtered[i]) {
+                ndspChnIirBiquadSetEnable(ch, false);
+                b.hw_voice_filtered[i] = false;
+                b.hw_voice_filter_at[i] = -1;
+            }
+        }
+    }
+    b.sound.drain_deferred_pcm_frees();
+}
+
 static void refill_sfx_channel(Backend &b)
 {
     for (ndspWaveBuf &wave : b.waves) {
@@ -3803,6 +3994,7 @@ static void refill_sfx_channel(Backend &b)
         uint64_t mixing = svcGetSystemTick();
 
         b.sound.render(wave.data_pcm16, AUDIO_FRAMES);
+        service_hw_voices(b);
         mixing = svcGetSystemTick() - mixing;
         sa3ds_ticks_audio += mixing;
         guard_mixing(b, mixing);
@@ -4004,6 +4196,16 @@ void open_sound(Backend &b)
         b.sound.set_streams_external(true);
         fprintf(stderr, "engine: ADX streams offloaded to hardware NDSP channels 1..2\n");
     }
+    b.hw_pcm_pool = static_cast<uint8_t *>(linearAlloc(HW_PCM_POOL_BYTES));
+    if (b.hw_pcm_pool != nullptr) {
+        hw_pcm_base = b.hw_pcm_pool;
+        memset(hw_pcm_used, 0, sizeof hw_pcm_used);
+        memset(hw_pcm_span, 0, sizeof hw_pcm_span);
+        b.sound.set_pcm_allocator(hw_pcm_pool_alloc, hw_pcm_pool_free, ndsp_flush_pcm);
+        b.hw_voices = true;
+        b.sound.set_voices_external(true);
+        fprintf(stderr, "engine: AICA voices offloaded to hardware NDSP channels 3..23 (512 KB linear pool)\n");
+    }
     ndspSetCallback(audio_ready, &b);
     b.sound_made = true;
     /* the New 3DS's third core, which the game's thread leaves free, where
@@ -4057,6 +4259,14 @@ void open_sound(Backend &b)
         }
         b.hw_streams = false;
         b.sound.set_streams_external(false);
+        b.hw_voices = false;
+        b.sound.set_voices_external(false);
+        b.sound.set_pcm_allocator(nullptr, nullptr, nullptr);
+        hw_pcm_base = nullptr;
+        if (b.hw_pcm_pool != nullptr) {
+            linearFree(b.hw_pcm_pool);
+            b.hw_pcm_pool = nullptr;
+        }
         linearFree(b.wave_data);
         b.wave_data = nullptr;
         b.sound.destroy();
@@ -4079,8 +4289,17 @@ void close_sound(Backend &b)
             ndspChnWaveBufClear(static_cast<int>(1U + i));
         }
     }
+    if (b.hw_voices) {
+        for (uint32_t i = 0; i < pc::Sound::HW_VOICES; i++) {
+            ndspChnWaveBufClear(static_cast<int>(3U + i));
+            b.hw_voice_active[i] = false;
+        }
+        b.hw_voices = false;
+        b.sound.set_voices_external(false);
+    }
     ndspSetCallback(nullptr, nullptr);
     ndspExit();
+    b.sound.drain_deferred_pcm_frees();
     if (b.stream_wave_data != nullptr) {
         linearFree(b.stream_wave_data);
         b.stream_wave_data = nullptr;
@@ -4088,6 +4307,12 @@ void close_sound(Backend &b)
     b.hw_streams = false;
     linearFree(b.wave_data);
     b.sound.destroy();
+    b.sound.set_pcm_allocator(nullptr, nullptr, nullptr);
+    hw_pcm_base = nullptr;
+    if (b.hw_pcm_pool != nullptr) {
+        linearFree(b.hw_pcm_pool);
+        b.hw_pcm_pool = nullptr;
+    }
     b.sound_made = false;
 }
 

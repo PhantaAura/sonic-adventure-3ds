@@ -70,6 +70,7 @@ public:
     size_t size() const { return live_; }
     bool empty() const { return live_ == 0; }
     size_t capacity() const { return states_.size(); }
+    uint32_t rehash_gen() const { return rehash_gen_; }
 
     iterator begin() { return iterator(this, 0); }
     iterator end() { return iterator(this, states_.size()); }
@@ -82,6 +83,7 @@ public:
         states_.clear();
         live_ = 0;
         tombs_ = 0;
+        rehash_gen_++;
     }
 
     iterator find(K key)
@@ -203,6 +205,7 @@ private:
         states_.assign(new_cap, EMPTY);
         live_ = 0;
         tombs_ = 0;
+        rehash_gen_++;
         const size_t mask = new_cap - 1;
 
         for (size_t i = 0; i < old_states.size(); i++) {
@@ -224,6 +227,7 @@ private:
     std::vector<uint8_t> states_;
     size_t live_ = 0;
     size_t tombs_ = 0;
+    uint32_t rehash_gen_ = 0;
 };
 
 struct Mesh {
@@ -367,6 +371,7 @@ public:
     static constexpr uint32_t TEX_CACHE_SIZE = 1U << TEX_CACHE_BITS;
     struct MeshSlot {
         uint32_t id = SA_CAP_NONE;
+        uint32_t gen = 0;
         Mesh *mesh = nullptr;
     };
     struct HandleSlot {

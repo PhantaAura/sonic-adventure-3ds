@@ -179,8 +179,9 @@ void Client::events()
 bool Client::mesh(uint32_t id, Mesh *&out)
 {
     MeshSlot &slot = mesh_cache[id & (MESH_CACHE_SIZE - 1)];
+    const uint32_t gen = names.meshes.rehash_gen();
 
-    if (slot.id == id && slot.mesh != nullptr && slot.mesh->tried) {
+    if (slot.id == id && slot.gen == gen && slot.mesh != nullptr && slot.mesh->tried) {
         out = slot.mesh;
         return out->ok;
     }
@@ -195,6 +196,7 @@ bool Client::mesh(uint32_t id, Mesh *&out)
     if (m.tried) {
         if (m.ok) {
             slot.id = id;
+            slot.gen = gen;
             slot.mesh = &m;
         }
         return m.ok;
@@ -216,6 +218,7 @@ bool Client::mesh(uint32_t id, Mesh *&out)
     m.ok = m.handle != SA_NULL;
     if (m.ok) {
         slot.id = id;
+        slot.gen = gen;
         slot.mesh = &m;
     }
     return m.ok;
@@ -703,9 +706,9 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_CAP_MESH: {
         sa_cap_mesh m;
         memcpy(&m, body, sizeof m);
-        size_t old_cap = names.meshes.capacity();
+        uint32_t old_gen = names.meshes.rehash_gen();
         Mesh &mesh = names.meshes[m.mesh];
-        if (names.meshes.capacity() != old_cap) {
+        if (names.meshes.rehash_gen() != old_gen) {
             clear_caches();
         }
         if (m.format == SA_MESH_NINJA_INLINE) {
@@ -1336,7 +1339,8 @@ const uint8_t *sa_pc_client_mesh_bytes(sa_pc_client *client, uint32_t mesh,
     const pc::Client::MeshSlot &slot =
         c->mesh_cache[mesh & (pc::Client::MESH_CACHE_SIZE - 1)];
 
-    if (slot.id == mesh && slot.mesh != nullptr && !slot.mesh->bytes.empty()) {
+    if (slot.id == mesh && slot.gen == c->names.meshes.rehash_gen() &&
+        slot.mesh != nullptr && !slot.mesh->bytes.empty()) {
         *bytes = static_cast<uint32_t>(slot.mesh->bytes.size());
         return slot.mesh->bytes.data();
     }

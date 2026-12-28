@@ -108,6 +108,12 @@ struct Voice {
     int filter_at; /* the cutoff the coefficients are for, or -1 */
     double filter_gain, filter_b1, filter_b2;
     double filter_y1, filter_y2;
+#ifdef SA_3DS
+    /* Hardware NDSP voice slot (0..20 -> NDSP ch 3..23), or -1 if software. */
+    int8_t hw_slot = -1;
+    const int16_t *hw_pcm = nullptr;
+    uint32_t hw_start_pos = 0;
+#endif
 };
 
 /* a midi channel. its pan and its bend start centred */
@@ -211,8 +217,18 @@ public:
     double rate() const;
     bool effects_bypassed() const { return effects_bypassed_; }
 #ifdef SA_3DS
+    static constexpr uint32_t HW_VOICES = 21; /* NDSP channels 3..23 */
     void set_streams_external(bool on) { streams_external_ = on; }
     bool streams_external() const { return streams_external_; }
+    void set_voices_external(bool on) { voices_external_ = on; }
+    bool voices_external() const { return voices_external_; }
+    void set_pcm_allocator(void *(*alloc_fn)(size_t), void (*free_fn)(void *),
+                           void (*flush_fn)(const void *, size_t))
+    {
+        pcm_alloc_ = alloc_fn;
+        pcm_free_ = free_fn;
+        pcm_flush_ = flush_fn;
+    }
     struct StreamHwInfo {
         bool playing = false;
         bool ending = false;
@@ -224,6 +240,25 @@ public:
     };
     StreamHwInfo stream_hw_info(uint32_t index) const;
     uint32_t stream_pull(uint32_t index, int16_t *out, uint32_t frames);
+    struct VoiceHwInfo {
+        bool active = false;
+        bool loops = false;
+        bool filtered = false;
+        uint64_t age = 0;
+        const int16_t *pcm = nullptr;
+        uint32_t start_pos = 0;
+        uint32_t loop_start = 0;
+        uint32_t loop_end = 0;
+        float rate = 0.0F;
+        float left = 0.0F;
+        float right = 0.0F;
+        int filter_at = -1;
+        float fg = 1.0F;
+        float fb1 = 0.0F;
+        float fb2 = 0.0F;
+    };
+    void hw_voice_snapshot(VoiceHwInfo out[HW_VOICES]) const;
+    void drain_deferred_pcm_frees();
 #endif
 
 private:
@@ -249,11 +284,14 @@ private:
     void voice_frame(Voice &voice, float &left, float &right,
                      const int16_t *cached_pcm = nullptr);
 #ifdef SA_3DS
-    static constexpr uint32_t PCM_CACHE_SLOTS = 16;
-    static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 32768;
-    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 262144;
+    static constexpr uint32_t PCM_CACHE_SLOTS = 32;
+    /* AICA split loop_end is a 16-bit register (<= 65535), so 65536 covers
+     * 100% of all possible SA1 soundbank voices. */
+    static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 65536;
+    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 458752;
     struct PcmCacheEntry {
         uint32_t start = 0;
+        uint32_t format = 0;
         uint32_t loop_start = 0;
         uint32_t loop_end = 0;
         uint32_t byte_len = 0;
@@ -266,9 +304,20 @@ private:
     uint32_t pcm_cache_bytes_ = 0;
     uint32_t pcm_cache_clock_ = 0;
     uint32_t pcm_cache_frame_ = 0;
+    void *(*pcm_alloc_)(size_t) = nullptr;
+    void (*pcm_free_)(void *) = nullptr;
+    void (*pcm_flush_)(const void *, size_t) = nullptr;
+    void *deferred_pcm_frees_[64] = {};
+    uint32_t deferred_pcm_free_count_ = 0;
+    bool pcm_is_hw_pinned(const int16_t *pcm) const;
+    void pcm_release_ptr(int16_t *pcm, bool defer);
+    void hw_detach_pcm(const int16_t *pcm);
+    void hw_release_voice(Voice &v);
+    int8_t hw_claim_slot(Voice &v, const int16_t *pcm);
+    void advance_hw_voice(Voice &v, uint32_t count);
     const int16_t *pcm_cache_get(const Voice &v);
     void pcm_cache_invalidate(uint32_t addr, uint32_t bytes);
-    void pcm_cache_clear();
+    void pcm_cache_clear(bool defer = false);
     void voice_block(Voice &voice, int32_t *__restrict left, int32_t *__restrict right,
                      uint32_t count);
     void voice_block_run(Voice &voice, int32_t *__restrict left, int32_t *__restrict right,
@@ -310,7 +359,12 @@ private:
     uint32_t active_voice_count_ = 0;
 #ifdef SA_3DS
     bool streams_external_ = false;
+    bool voices_external_ = false;
     uint32_t stream_serial_[STREAMS] = {};
+    int8_t hw_slots_[HW_VOICES] = {
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+    };
 #endif
     void activate_voice(Voice &voice);
     Channel channels_[PORTS][CHANNELS] = {};
