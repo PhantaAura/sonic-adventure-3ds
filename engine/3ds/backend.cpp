@@ -271,6 +271,7 @@ struct Backend {
     C3D_AttrInfo lit_attributes;
     C3D_BufInfo lit_buffers;
     int lit_eye = 0, lit_place = 0, lit_light = 0, lit_env = 0, lit_sel = 0;
+    int lit_matclr = -1, lit_ramp = -1;
     C3D_Tex palette_tex;
     bool palette_made = false;
     /* palette_words newer than the texture's texels */
@@ -1126,6 +1127,33 @@ void send_resident_sel(const Backend &b, bool env)
     GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(sel), 4);
 }
 
+void send_resident_color(const Backend &b, const float matclr[4], const float ramp[4])
+{
+    if (b.lit_matclr < 0 || b.lit_ramp < 0 || gpuCmdBufOffset + 16 > gpuCmdBufSize) {
+        return;
+    }
+    C3D_FVec *mc = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_matclr];
+    C3D_FVec *rm = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_ramp];
+
+    mc->x = matclr[0];
+    mc->y = matclr[1];
+    mc->z = matclr[2];
+    mc->w = matclr[3];
+    rm->x = ramp[0];
+    rm->y = ramp[1];
+    rm->z = ramp[2];
+    rm->w = ramp[3];
+    if (b.lit_ramp == b.lit_matclr + 1) {
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_matclr);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(mc), 8);
+    } else {
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_matclr);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(mc), 4);
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_ramp);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rm), 4);
+    }
+}
+
 /* the palettes' base colors as the palette texture's texels: entry e of
  * palette p at texel (e, p) of 256 by 8, in the PICA200's tiles of 8 by 8,
  * each a Morton order, as RGBA8 words. a color is pc::rgba's, ARGB taken to
@@ -1464,6 +1492,8 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     bool lit_bound = false; /* the lit shader's program and buffers are bound */
     bool palette_bound = false;
     int env_sent = -1; /* the sel last sent: 0 the mesh's uv, 1 the env map's */
+    bool color_sent = false;
+    float last_matclr[4] = {}, last_ramp[4] = {};
     const uint32_t cmdbuf_limit = static_cast<uint32_t>(gpuCmdBufSize * CMDBUF_FULL);
     constexpr uint32_t MAX_BURST_TAIL = 44;
     bool burst_prefix_ready = false;
@@ -1497,6 +1527,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             lit_bound = lit;
             program_switched = true;
             env_sent = -1;
+            color_sent = false;
             placed_world = -1;
             resident_env_ready = false;
             shown = NAN;
@@ -1631,6 +1662,18 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             env_sent = need_env ? 1 : 0;
             send_resident_sel(b, need_env);
         }
+        if (lit && (s.flags & pc::BATCH_WHITE)) {
+            const float *mc = b.scene.resident_matclr(s.reserved);
+            const float *rm = b.scene.resident_ramp(s.reserved);
+
+            if (!color_sent || memcmp(last_matclr, mc, sizeof last_matclr) != 0 ||
+                memcmp(last_ramp, rm, sizeof last_ramp) != 0) {
+                send_resident_color(b, mc, rm);
+                memcpy(last_matclr, mc, sizeof last_matclr);
+                memcpy(last_ramp, rm, sizeof last_ramp);
+                color_sent = true;
+            }
+        }
         uint32_t before_draw = gpuCmdBufOffset;
         draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
         sa3ds_bound_texture = nullptr;
@@ -1711,8 +1754,16 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                     const bool tex_same = (ns.texture == bound && ns.sample == sampled);
 
                     if (world_changed) {
+                        const bool need_color = (s.flags & pc::BATCH_WHITE) != 0;
+                        const float *nmc = need_color ? b.scene.resident_matclr(ns.reserved) : nullptr;
+                        const float *nrm = need_color ? b.scene.resident_ramp(ns.reserved) : nullptr;
+                        const bool color_changed =
+                            need_color && (!color_sent ||
+                                           memcmp(last_matclr, nmc, sizeof last_matclr) != 0 ||
+                                           memcmp(last_ramp, nrm, sizeof last_ramp) != 0);
                         const uint32_t need_words =
-                            (need_env ? 34U : 26U) + (tex_same ? 22U : burst_words);
+                            (need_env ? 34U : 26U) + (color_changed ? 16U : 0U) +
+                            (tex_same ? 22U : burst_words);
 
                         if (gpuCmdBufOffset + need_words >= cmdbuf_limit) {
                             break;
@@ -1724,6 +1775,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                         }
                         resident_made = nm;
                         send_resident_uniforms(b, resident_made, need_env);
+                        if (color_changed) {
+                            send_resident_color(b, nmc, nrm);
+                            memcpy(last_matclr, nmc, sizeof last_matclr);
+                            memcpy(last_ramp, nrm, sizeof last_ramp);
+                            color_sent = true;
+                        }
                         cur_reserved = ns.reserved;
                         placed_world = 2 + (int)cur_reserved;
                         resident_env_ready = need_env;
@@ -3305,6 +3362,8 @@ sa_result sa::backend_create(sa_engine &engine)
         b->lit_light = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "light");
         b->lit_env = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "envrow");
         b->lit_sel = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "sel");
+        b->lit_matclr = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "matclr");
+        b->lit_ramp = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "ramp");
         AttrInfo_Init(&b->lit_attributes);
         AttrInfo_AddLoader(&b->lit_attributes, 0, GPU_FLOAT, 3);
         AttrInfo_AddLoader(&b->lit_attributes, 1, GPU_FLOAT, 2);
