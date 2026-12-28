@@ -2198,9 +2198,10 @@ static uint32_t shape_of(const NJS_MODEL *model)
  * picture_names. begin_picture steps picture_names, so no slot is cleared.
  * every draw no task owns counts as one drawer's */
 #ifdef SA_3DS
-/* the 3DS's: the stages' busiest picture named 307 (Sky Deck, Azahar) of the
- * 4096 these hold, where 1 << 17 took 2 MB of an Old 3DS's 64 */
-#define NAME_SLOTS (1U << 13)
+/* On 3DS without desktop capture, nth_of() is bypassed (draw.thing/nth are
+ * unused by the 3DS backend); keep only 512 slots (8 KB vs 128 KB) in .bss
+ * to give Old 3DS +120 KB of permanent heap headroom. */
+#define NAME_SLOTS (1U << 9)
 #else
 #define NAME_SLOTS (1U << 17)
 #endif

@@ -1108,16 +1108,6 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
         resident_worlds_.size() >= UINT16_MAX) {
         return false;
     }
-    bool nearest = false;
-#ifdef __arm__
-    uint32_t control;
-
-    __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
-    if ((control & (3U << 22)) != 0) {
-        return false;
-    }
-    nearest = true;
-#endif
     /* 2-way set-associative lookup keyed by (mesh.serial, layout-relevant
      * material flags hash) so animated materials whose pointer changes each
      * frame still hit without re-uploading or falling back to CPU. */
@@ -1164,6 +1154,16 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
     CacheItem &item = *slot_ptr;
 
     if (!hit) {
+        bool nearest = false;
+#ifdef __arm__
+        uint32_t control;
+
+        __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
+        if ((control & (3U << 22)) != 0) {
+            return false;
+        }
+        nearest = true;
+#endif
         const uint8_t *scan = mesh.sets;
         uint32_t opaque_corners = 0;
         uint32_t blend_sets = 0;
@@ -1805,6 +1805,43 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                 bout[i] = pal_base[entry];
             }
         }
+    } else if (want_intensity && !want_normal && !want_env && mnrm != nullptr) {
+        /* Fast VFP-register path for SA_SHADE_RAMP / SA_SHADE_LINEAR (Sonic,
+         * Tails, NPCs, enemies, items): eliminates per-vertex mode branches
+         * and cross-TU ninja_intensity() calls. */
+        const float dlx = -shade.diffuse * lx;
+        const float dly = -shade.diffuse * ly;
+        const float dlz = -shade.diffuse * lz;
+        const float amb = shade.ambient;
+        float *__restrict iout = intensity_.data();
+
+        if (shade.mode == SA_SHADE_RAMP) {
+            for (uint32_t i = 0; i < points; i++) {
+                const float px = mpts[i * 3 + 0];
+                const float py = mpts[i * 3 + 1];
+                const float pz = mpts[i * 3 + 2];
+
+                wout[i * 3 + 0] = w00 * px + w01 * py + w02 * pz + w03;
+                wout[i * 3 + 1] = w10 * px + w11 * py + w12 * pz + w13;
+                wout[i * 3 + 2] = w20 * px + w21 * py + w22 * pz + w23;
+                float prod = mnrm[i * 3 + 0] * dlx + mnrm[i * 3 + 1] * dly +
+                             mnrm[i * 3 + 2] * dlz;
+
+                iout[i] = amb + (prod > 0.0F ? prod : 0.0F);
+            }
+        } else {
+            for (uint32_t i = 0; i < points; i++) {
+                const float px = mpts[i * 3 + 0];
+                const float py = mpts[i * 3 + 1];
+                const float pz = mpts[i * 3 + 2];
+
+                wout[i * 3 + 0] = w00 * px + w01 * py + w02 * pz + w03;
+                wout[i * 3 + 1] = w10 * px + w11 * py + w12 * pz + w13;
+                wout[i * 3 + 2] = w20 * px + w21 * py + w22 * pz + w23;
+                iout[i] = amb + (mnrm[i * 3 + 0] * dlx + mnrm[i * 3 + 1] * dly +
+                                 mnrm[i * 3 + 2] * dlz);
+            }
+        }
     } else
 #endif
     for (uint32_t i = 0; i < points; i++) {
@@ -2088,6 +2125,45 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                     palette_triangle<false>(tri, corners + c,
                                             uv != nullptr ? uv + c * 2 : nullptr,
                                             world_.data(), base_.data(), offset_.data());
+                }
+            } else if (color == CORNER_SCALED && !env && !want_palette) {
+                /* Hoisted inline fast path for SA_SHADE_RAMP / SA_SHADE_LINEAR
+                 * triangles: avoids per-corner switch, cross-TU ninja_scaled()
+                 * call, and unused base_/offset_ reads. */
+                const float *__restrict wp = world_.data();
+                const float *__restrict ip = intensity_.data();
+                const uint32_t d_a = diffuse & 0xff000000U;
+                const uint32_t d_r = (diffuse >> 16) & 0xffU;
+                const uint32_t d_g = (diffuse >> 8) & 0xffU;
+                const uint32_t d_b = diffuse & 0xffU;
+
+                for (int k = 0; k < 3; k++) {
+                    uint32_t i = corners[c + k];
+                    Vertex &out = tri[k];
+                    float inten = ip[i];
+                    float held = inten > 0.0F ? (inten < 1.0F ? inten : 1.0F) : 0.0F;
+                    uint32_t sc = static_cast<uint32_t>(held * 255.0F);
+                    uint32_t vr = d_r * sc;
+                    uint32_t vg = d_g * sc;
+                    uint32_t vb = d_b * sc;
+                    uint32_t sr = (vr + 1U + (vr >> 8)) >> 8;
+                    uint32_t sg = (vg + 1U + (vg >> 8)) >> 8;
+                    uint32_t sb = (vb + 1U + (vb >> 8)) >> 8;
+
+                    out.at[0] = wp[i * 3 + 0];
+                    out.at[1] = wp[i * 3 + 1];
+                    out.at[2] = wp[i * 3 + 2];
+                    out.base = d_a | (sb << 16) | (sg << 8) | sr;
+#ifndef SA_3DS
+                    out.offset = 0;
+#endif
+                    if (uv != nullptr) {
+                        out.uv[0] = uv[(c + k) * 2];
+                        out.uv[1] = uv[(c + k) * 2 + 1];
+                    } else {
+                        out.uv[0] = 0.0F;
+                        out.uv[1] = 0.0F;
+                    }
                 }
             } else {
                 for (int k = 0; k < 3; k++) {

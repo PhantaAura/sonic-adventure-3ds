@@ -1402,6 +1402,38 @@ void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t coun
  * picture onto the GPU's axes keeps a winding, as Mtx_PerspTilt's does.
  * without it, a translucent shape showed its inside through its outside.
  * the bottom screen's HUD, which place_bottom moves, culls nothing */
+/* Per-frame cache of computed resident_rows() matrices keyed by s.reserved
+ * (world_index). With texture-first opaque sorting (and 3D dual-eye), each
+ * world_index is referenced across multiple texture groups; caching avoids
+ * repeating 4x3 * 4x4 VFP multiplies and NaN checks on Core 1. */
+struct ResidentRowEntry {
+    uint32_t gen = 0;
+    uint8_t ok = 0;
+    uint8_t has_env = 0;
+    float rows[28];
+};
+std::vector<ResidentRowEntry> resident_row_cache;
+uint32_t resident_row_gen = 0;
+
+const float *cached_resident_rows(const Backend &b, uint32_t world_idx, bool need_env)
+{
+    if (world_idx >= resident_row_cache.size()) {
+        resident_row_cache.resize(world_idx + 1U);
+    }
+    ResidentRowEntry &e = resident_row_cache[world_idx];
+
+    if (e.gen == resident_row_gen && (!need_env || e.has_env)) {
+        return e.ok ? e.rows : nullptr;
+    }
+    e.gen = resident_row_gen;
+    e.has_env = need_env ? 1U : 0U;
+    e.ok = resident_rows(b, b.scene.resident_world(world_idx),
+                         b.scene.resident_light(world_idx), e.rows, need_env)
+               ? 1U
+               : 0U;
+    return e.ok ? e.rows : nullptr;
+}
+
 void draw_batches(Backend &b, const std::vector<Placed> &placed, float separation,
                   bool culls)
 {
@@ -1411,7 +1443,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     int placed_world = -1;
     /* the resident draw in hand: its rows, and whether the GPU can take them */
     bool resident_bad = false;
-    float resident_made[28];
+    const float *resident_made = nullptr;
     uint32_t bound = UINT32_MAX, sampled = UINT32_MAX, combined = UINT32_MAX;
     uint32_t blended = UINT32_MAX, tested = UINT32_MAX, alpha_tested = UINT32_MAX;
     bool packet_ready = false;
@@ -1488,9 +1520,8 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                 resident_due = true;
                 placed_world = 2 + (int)s.reserved;
                 resident_env_ready = need_env;
-                resident_bad = !resident_rows(b, b.scene.resident_world(s.reserved),
-                                              b.scene.resident_light(s.reserved), resident_made,
-                                              need_env);
+                resident_made = cached_resident_rows(b, s.reserved, need_env);
+                resident_bad = resident_made == nullptr;
                 if (resident_bad) {
                     unsent_triangles += p.count / 3;
                 }
@@ -1686,11 +1717,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                         if (gpuCmdBufOffset + need_words >= cmdbuf_limit) {
                             break;
                         }
-                        if (!resident_rows(b, b.scene.resident_world(ns.reserved),
-                                           b.scene.resident_light(ns.reserved),
-                                           resident_made, need_env)) {
+                        const float *nm = cached_resident_rows(b, ns.reserved, need_env);
+
+                        if (nm == nullptr) {
                             break;
                         }
+                        resident_made = nm;
                         send_resident_uniforms(b, resident_made, need_env);
                         cur_reserved = ns.reserved;
                         placed_world = 2 + (int)cur_reserved;
@@ -2601,6 +2633,7 @@ void render(Backend &b)
 
     b.scene.uniform(u);
     world_place(b, u.view);
+    resident_row_gen++;
     uint64_t begin_at = sa3ds_profile_tick();
     /* Finish any batched VRAM texture DMA copies before beginning the GPU frame. */
     vram_stage_flush(b);
@@ -2662,25 +2695,32 @@ void render(Backend &b)
                           if (rx != ry) {
                               return rx > ry;
                           }
-                          if (rx != 0 && x->state.reserved != y->state.reserved) {
-                              return x->state.reserved < y->state.reserved;
-                          }
-                          uint32_t cx = x->state.flags & (pc::BATCH_CUTOUT | pc::BATCH_WHITE);
-                          uint32_t cy = y->state.flags & (pc::BATCH_CUTOUT | pc::BATCH_WHITE);
+                          /* Group by combiner/shader-mode/cull/texture BEFORE
+                           * world matrix (reserved) so draw_batches()'s burst
+                           * loop stays unbroken (switching world uniforms
+                           * inline in 24 words without re-binding textures or
+                           * thrashing PICA200's texture cache). */
+                          uint32_t cx = x->state.flags &
+                                        (pc::BATCH_CUTOUT | pc::BATCH_WHITE | pc::BATCH_ENV);
+                          uint32_t cy = y->state.flags &
+                                        (pc::BATCH_CUTOUT | pc::BATCH_WHITE | pc::BATCH_ENV);
 
                           if (cx != cy) {
                               return cx < cy;
                           }
-                          if (x->state.texture != y->state.texture) {
-                              return x->state.texture < y->state.texture;
-                          }
-                          if (x->state.flags != y->state.flags) {
-                              return x->state.flags < y->state.flags;
-                          }
                           if (x->state.cull != y->state.cull) {
                               return x->state.cull < y->state.cull;
                           }
-                          return x->state.sample < y->state.sample;
+                          if (x->state.texture != y->state.texture) {
+                              return x->state.texture < y->state.texture;
+                          }
+                          if (x->state.sample != y->state.sample) {
+                              return x->state.sample < y->state.sample;
+                          }
+                          if (rx != 0 && x->state.reserved != y->state.reserved) {
+                              return x->state.reserved < y->state.reserved;
+                          }
+                          return x->state.flags < y->state.flags;
                       });
         }
     };
