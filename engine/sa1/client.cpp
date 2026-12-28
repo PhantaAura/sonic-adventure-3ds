@@ -703,7 +703,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_CAP_MESH: {
         sa_cap_mesh m;
         memcpy(&m, body, sizeof m);
+        size_t old_cap = names.meshes.capacity();
         Mesh &mesh = names.meshes[m.mesh];
+        if (names.meshes.capacity() != old_cap) {
+            clear_caches();
+        }
         if (m.format == SA_MESH_NINJA_INLINE) {
             mesh.bytes.assign(body + sizeof m, body + head.size);
         }

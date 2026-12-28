@@ -1229,10 +1229,14 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
             }
             cache_release(item);
         }
-        /* Require repeat use before caching non-scene actors that may deform. */
+        /* Require repeat use before caching non-scene actors that may deform.
+         * Also skip the resident ring on first sight so 1-frame deforming
+         * meshes (animations, Character Select, events) do not thrash the
+         * ring buffer and residents_ hash map with throwaway uploads. */
         if (item.serial != mesh.serial) {
             item.serial = mesh.serial;
             if ((d.instance & SA_INSTANCE_SCENE) == 0) {
+                skip_ring = true;
                 return false;
             }
         }

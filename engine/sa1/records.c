@@ -3135,6 +3135,14 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
         begin_picture();
     }
     if (visible_only && (flags & SA_DRAW_OUT)) {
+#ifdef SA_3DS
+        /* The 3DS backend does not use desktop world.cpp interpolation
+         * (draw.thing / draw.nth): skip to_world(), part_drawn(), shape_of(),
+         * and nth_of() completely for offscreen culled models on Core 0. */
+        if (!capture) {
+            return;
+        }
+#endif
         /* Keep the picture even when every model is out. Keep the hidden
          * call's part matching and naming too, so later visible draws have
          * the same instance/thing/nth. No consumer of this mode needs the
@@ -3348,16 +3356,29 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
         draw.instance = part->instance;
     } else {
 #ifdef SA_3DS
-        uint64_t shaping = CAPTURE_TICK();
-#endif
+        /* The 3DS backend never reads draw.thing or draw.nth (only desktop
+         * world.cpp interpolation does); skip shape_of() hashing and nth_of()
+         * probing on every non-part draw on Core 0 unless writing a capture. */
+        if (!capture) {
+            draw.thing = 0;
+            draw.nth = 0;
+        } else {
+            uint64_t shaping = CAPTURE_TICK();
+
+            draw.thing = shape_of(model);
+            sa3ds_ticks_model_parts[3] += CAPTURE_TICK() - shaping;
+            if (!nth_of(draw.instance, draw.thing, &draw.nth)) {
+                picture_lost++;
+                return;
+            }
+        }
+#else
         draw.thing = shape_of(model);
-#ifdef SA_3DS
-        sa3ds_ticks_model_parts[3] += CAPTURE_TICK() - shaping;
-#endif
         if (!nth_of(draw.instance, draw.thing, &draw.nth)) {
             picture_lost++;
             return;
         }
+#endif
     }
     draw.view = view_id(1);
     if (draw.view == 0) {

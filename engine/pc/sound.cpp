@@ -2356,7 +2356,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
         for (uint32_t k = 0; k < count && v.on; k++) {
             float fl = 0.0F, fr = 0.0F;
 
-            voice_frame(v, fl, fr);
+            voice_frame(v, fl, fr, cached_pcm);
             left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
             right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
         }
@@ -2407,7 +2407,49 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
         const int32_t gr_q = clamp_gain_q15(scale * to_right);
 
         if (gl_q != 0 || gr_q != 0) {
-            if (v.format == FORMAT_ADPCM) {
+            if (cached_pcm != nullptr) {
+                if (v.loop_end < 131071U) {
+                    uint32_t pos = static_cast<uint32_t>(v.position * 32768.0);
+                    const uint32_t adv = static_cast<uint32_t>(advance * 32768.0 + 0.5);
+
+                    if (gl_q == gr_q) {
+                        for (uint32_t k = 0; k < fast_n; k++) {
+                            uint32_t at = pos >> 15;
+                            int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                            int32_t a = cached_pcm[at];
+                            int32_t x = a + (((cached_pcm[at + 1] - a) * frac) >> 15);
+                            int32_t m = (x * gl_q) >> ACC_SHIFT;
+
+                            left[k] += m;
+                            right[k] += m;
+                            pos += adv;
+                        }
+                    } else {
+                        for (uint32_t k = 0; k < fast_n; k++) {
+                            uint32_t at = pos >> 15;
+                            int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                            int32_t a = cached_pcm[at];
+                            int32_t x = a + (((cached_pcm[at + 1] - a) * frac) >> 15);
+
+                            left[k] += (x * gl_q) >> ACC_SHIFT;
+                            right[k] += (x * gr_q) >> ACC_SHIFT;
+                            pos += adv;
+                        }
+                    }
+                    pos_fp = static_cast<uint64_t>(pos) << 17;
+                } else {
+                    for (uint32_t k = 0; k < fast_n; k++) {
+                        uint32_t at = static_cast<uint32_t>(pos_fp >> 32);
+                        int32_t frac15 = static_cast<int32_t>(static_cast<uint32_t>(pos_fp) >> 17);
+                        int32_t a = cached_pcm[at];
+                        int32_t x = a + (((cached_pcm[at + 1] - a) * frac15) >> 15);
+
+                        left[k] += (x * gl_q) >> ACC_SHIFT;
+                        right[k] += (x * gr_q) >> ACC_SHIFT;
+                        pos_fp += adv_fp;
+                    }
+                }
+            } else if (v.format == FORMAT_ADPCM) {
                 const bool check_loop = v.loops && !v.loop_saved;
                 const uint32_t lstart = v.loop_start;
 
