@@ -85,6 +85,7 @@ extern "C" int game_mode;
 /* settings.txt's "aa 0" draws the top screen without its supersampling, and
  * "fps 30" holds the game at one picture a frame (front.c) */
 extern "C" int sa3ds_antialias, sa3ds_fps, sa3ds_resident, sa3ds_batch_sort, sa3ds_corner_limit;
+extern "C" int native_voices_english, native_text_english;
 uint64_t merged_batches;
 
 /* State binding remains citro3d's; only the fixed array-draw packet is
@@ -100,7 +101,7 @@ static bool cancelOrbit;
 
 extern "C" int sa3ds_touch_read(int allowed, int *dx, int *dy, int *zoom)
 {
-    if (!allowed || !orbit.enabled) {
+    if (!allowed || (!orbit.enabled && !sa3ds_has_core2 && !orbit.dx && !orbit.dy && !orbit.zoom)) {
         orbit.clear();
         return 0;
     }
@@ -2541,6 +2542,190 @@ static void shop_page(std::vector<Corner> &flat, std::vector<Corner> &text)
     bottom_text(text,(320-text_width(msg,1))/2,195,1,MENU_WHITE,msg);
     bottom_text(text,70,218,1,MENU_GOLD,"D-PAD MOVE   A SELECT   B BACK");
 }
+std::atomic<bool> settings_open{false};
+std::atomic<uint32_t> settings_rev{0};
+std::atomic<uint64_t> settings_saved_until{0};
+
+bool is_managed_setting_line(const char *line)
+{
+    static const char *const keys[] = {
+        "fps ", "hud ", "hudscale ", "touchcamera ", "camsensitivity ",
+        "caminvertx ", "caminverty ", "voices ", "text "};
+    for (const char *k : keys) {
+        if (strncmp(line, k, strlen(k)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool settings_save()
+{
+    static const char *const path = "sdmc:/sa3ds/settings.txt";
+    static const char *const tmp = "sdmc:/sa3ds/settings.txt.tmp";
+    std::vector<std::string> preserved;
+
+    mkdir("sdmc:/sa3ds", 0777);
+    if (FILE *in = fopen(path, "r")) {
+        char line[256];
+        while (fgets(line, sizeof line, in)) {
+            if (!is_managed_setting_line(line)) {
+                preserved.emplace_back(line);
+            }
+        }
+        fclose(in);
+    }
+    FILE *out = fopen(tmp, "wb");
+    if (!out) {
+        return false;
+    }
+    for (const std::string &s : preserved) {
+        fputs(s.c_str(), out);
+        if (!s.empty() && s.back() != '\n') {
+            fputc('\n', out);
+        }
+    }
+    fprintf(out, "fps %d\n", sa3ds_fps == 60 ? 60 : 30);
+    fprintf(out, "hud %s\n", sa3ds_hud_bottom ? "bottom" : "top");
+    fprintf(out, "hudscale %d\n", sa3ds_hud_scale);
+    fprintf(out, "touchcamera %d\n", orbit.enabled ? 1 : 0);
+    fprintf(out, "camsensitivity %d\n", orbit.sensitivity);
+    fprintf(out, "caminvertx %d\n", orbit.sx < 0 ? 1 : 0);
+    fprintf(out, "caminverty %d\n", orbit.sy < 0 ? 1 : 0);
+    fprintf(out, "voices %s\n", native_voices_english ? "english" : "japanese");
+    fprintf(out, "text %s\n", native_text_english ? "english" : "japanese");
+    bool ok = !ferror(out) && fflush(out) == 0 && fsync(fileno(out)) == 0;
+    if (fclose(out) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        remove(tmp);
+        return false;
+    }
+    return sa3ds_save::install(path, tmp);
+}
+
+void settings_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
+{
+    constexpr uint32_t navy = 0xff690f02, row_a = 0xff822006, row_b = 0xff942a08;
+    constexpr uint32_t pill_off = 0xff5a1a05, pill_on = 0xffd07818, save_ok = 0xff309830;
+    constexpr uint32_t cyan = 0xffffcf61;
+
+    bottom_quad(flat, 0, 0, 320, 240, navy);
+    bottom_quad(flat, 0, 0, 320, 24, 0xff4c0901);
+    bottom_quad(flat, 0, 24, 320, 26, MENU_GOLD);
+    const char *title = "SA3DS SETTINGS";
+    bottom_text(text, (320 - text_width(title, 2)) / 2.0F, 5, 2, MENU_WHITE, title);
+
+    char hud_scale_buf[16], cam_spd_buf[16];
+    snprintf(hud_scale_buf, sizeof hud_scale_buf, "< %d%% >", sa3ds_hud_scale);
+    snprintf(cam_spd_buf, sizeof cam_spd_buf, "< %d%% >", orbit.sensitivity);
+    const char *inv_str = (orbit.sx < 0 && orbit.sy < 0) ? "X + Y"
+                        : (orbit.sx < 0)                 ? "X ONLY"
+                        : (orbit.sy < 0)                 ? "Y ONLY"
+                                                         : "OFF";
+    struct Row {
+        const char *label;
+        const char *value;
+        bool active;
+    };
+    const Row rows[8] = {
+        {"FPS LIMIT", sa3ds_fps == 60 ? "60 AUTO" : "30 LOCK", sa3ds_fps == 60},
+        {"HUD POSITION", sa3ds_hud_bottom ? "BOTTOM" : "TOP", sa3ds_hud_bottom != 0},
+        {"HUD SCALE", hud_scale_buf, false},
+        {"TOUCH CAMERA", orbit.enabled ? "ON" : "OFF", orbit.enabled},
+        {"CAM SPEED", cam_spd_buf, false},
+        {"CAM INVERT", inv_str, orbit.sx < 0 || orbit.sy < 0},
+        {"VOICES", native_voices_english ? "ENGLISH" : "JAPANESE", native_voices_english != 0},
+        {"TEXT", native_text_english ? "ENGLISH" : "JAPANESE", native_text_english != 0},
+    };
+    for (int i = 0; i < 8; i++) {
+        float y0 = 28.0F + i * 22.0F;
+        float y1 = y0 + 20.0F;
+        bottom_quad(flat, 8, y0, 312, y1, (i & 1) ? row_b : row_a);
+        bottom_text(text, 16, y0 + 6, 1, MENU_WHITE, rows[i].label);
+        bottom_quad(flat, 186, y0 + 2, 306, y1 - 2, rows[i].active ? pill_on : pill_off);
+        float vw = text_width(rows[i].value, 1);
+        bottom_text(text, 246.0F - vw * 0.5F, y0 + 6, 1,
+                    rows[i].active ? MENU_WHITE : cyan, rows[i].value);
+    }
+
+    const bool saved_now = settings_saved_until.load(std::memory_order_relaxed) > osGetTime();
+    bottom_quad(flat, 0, 206, 320, 208, MENU_GOLD);
+    bottom_quad(flat, 12, 212, 154, 234, saved_now ? save_ok : pill_on);
+    const char *save_lbl = saved_now ? "SAVED!" : "SAVE SETTINGS";
+    bottom_text(text, 83.0F - text_width(save_lbl, 1) * 0.5F, 219, 1, MENU_WHITE, save_lbl);
+
+    bottom_quad(flat, 166, 212, 308, 234, pill_off);
+    const char *close_lbl = "CLOSE (SELECT)";
+    bottom_text(text, 237.0F - text_width(close_lbl, 1) * 0.5F, 219, 1, MENU_GOLD, close_lbl);
+}
+
+void settings_tap(int x, int y)
+{
+    if (y >= 210 && y <= 238) {
+        if (x >= 10 && x <= 156) {
+            if (settings_save()) {
+                settings_saved_until.store(osGetTime() + 1500ULL, std::memory_order_relaxed);
+            }
+            settings_rev.fetch_add(1, std::memory_order_relaxed);
+            sa3ds_bottom_dirty = 1;
+        } else if (x >= 164 && x <= 310) {
+            settings_open.store(false, std::memory_order_relaxed);
+            settings_rev.fetch_add(1, std::memory_order_relaxed);
+            sa3ds_bottom_dirty = 1;
+        }
+        return;
+    }
+    if (y < 28 || y >= 28 + 8 * 22 || x < 8 || x > 312) {
+        return;
+    }
+    int row = (y - 28) / 22;
+    bool left_half = (x >= 186 && x < 246);
+    switch (row) {
+    case 0:
+        sa3ds_fps = (sa3ds_fps == 60) ? 30 : 60;
+        break;
+    case 1:
+        sa3ds_hud_bottom = sa3ds_hud_bottom ? 0 : 1;
+        break;
+    case 2:
+        if (left_half) {
+            sa3ds_hud_scale = sa3ds_hud_scale > 60 ? sa3ds_hud_scale - 10 : 100;
+        } else {
+            sa3ds_hud_scale = sa3ds_hud_scale < 100 ? sa3ds_hud_scale + 10 : 60;
+        }
+        break;
+    case 3:
+        orbit.enabled = !orbit.enabled;
+        break;
+    case 4:
+        if (left_half) {
+            orbit.sensitivity = orbit.sensitivity > 25 ? orbit.sensitivity - 25 : 200;
+        } else {
+            orbit.sensitivity = orbit.sensitivity < 200 ? orbit.sensitivity + 25 : 25;
+        }
+        break;
+    case 5: {
+        int mask = (orbit.sx < 0 ? 1 : 0) | (orbit.sy < 0 ? 2 : 0);
+        mask = (mask + 1) & 3;
+        orbit.sx = (mask & 1) ? -1 : 1;
+        orbit.sy = (mask & 2) ? -1 : 1;
+        break;
+    }
+    case 6:
+        native_voices_english = native_voices_english ? 0 : 1;
+        break;
+    case 7:
+        native_text_english = native_text_english ? 0 : 1;
+        break;
+    default:
+        return;
+    }
+    settings_rev.fetch_add(1, std::memory_order_relaxed);
+    sa3ds_bottom_dirty = 1;
+}
+
 void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
 {
     const sa1_garden_view *view = garden_now();
@@ -2550,7 +2735,17 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
         constexpr uint32_t navy = 0xff690f02, blue = 0xffa43408;
         constexpr uint32_t cyan = 0xffffcf61;
         bottom_quad(flat, 0, 0, 320, 240, navy);
-        if (!orbit.enabled) return;
+        auto draw_settings_pill = [&]() {
+            bottom_text(text, 8, 223, 1, cyan, "SELECT: SETTINGS");
+            bottom_quad(flat, 238, 217, 314, 235, MENU_GOLD);
+            bottom_quad(flat, 239, 218, 313, 234, blue);
+            bottom_text(text, 276.0F - text_width("SETTINGS", 1) * 0.5F, 222, 1, MENU_WHITE,
+                        "SETTINGS");
+        };
+        if (!orbit.enabled) {
+            draw_settings_pill();
+            return;
+        }
         auto label = [&](const char *str, int y, int scale, uint32_t color) {
             bottom_text(text, (320-text_width(str, scale))/2.0F, y, scale, color, str);
         };
@@ -2582,10 +2777,11 @@ void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
         }
         bottom_text(text,132,103,2,navy,"SWIPE");
         label("SWIPE", 101, 2, MENU_WHITE);
-        bottom_quad(flat,0,181,320,228,navy);
+        bottom_quad(flat,0,181,320,240,navy);
         bottom_quad(flat,0,181,320,183,MENU_GOLD);
-        label("L + SWIPE UP / DOWN   ZOOM", 189, 1, MENU_GOLD);
-        label("DOUBLE TAP   RECENTER", 211, 1, MENU_WHITE);
+        label("L + SWIPE UP / DOWN   ZOOM", 188, 1, MENU_GOLD);
+        label("DOUBLE TAP   RECENTER", 203, 1, MENU_WHITE);
+        draw_settings_pill();
         return;
     }
     static const char *const tab_names[TABS] = {"VMU", "CHAO", "GAME", "SHOP"};
@@ -3085,15 +3281,24 @@ void render(Backend &b)
     static uint32_t bottom_static_frames = 0;
     static bool last_bottom_orbit = false;
     static bool last_bottom_vmu = false;
+    static bool last_bottom_settings = false;
+    static uint32_t last_bottom_settings_rev = 0;
     const bool vmu_on = native_vmu_show_on() != 0;
+    const bool s_open = settings_open.load(std::memory_order_relaxed);
+    const uint32_t s_rev = settings_rev.load(std::memory_order_relaxed);
+    const bool s_saved = settings_saved_until.load(std::memory_order_relaxed) > osGetTime();
     const bool bottom_static_eligible =
-        under.empty() && !sa3ds_hud_bottom && garden_now() == nullptr;
+        (s_open && !s_saved) ||
+        (!s_open && under.empty() && !sa3ds_hud_bottom && garden_now() == nullptr);
     if (!bottom_static_eligible || sa3ds_bottom_dirty ||
-        orbit.enabled != last_bottom_orbit || vmu_on != last_bottom_vmu) {
+        orbit.enabled != last_bottom_orbit || vmu_on != last_bottom_vmu ||
+        s_open != last_bottom_settings || s_rev != last_bottom_settings_rev) {
         bottom_static_frames = 0;
         sa3ds_bottom_dirty = 0;
         last_bottom_orbit = orbit.enabled;
         last_bottom_vmu = vmu_on;
+        last_bottom_settings = s_open;
+        last_bottom_settings_rev = s_rev;
     }
     const bool draw_bottom = !bottom_static_eligible || bottom_static_frames < 3U ||
                              (bottom_static_frames % 60U) == 0U;
@@ -3111,8 +3316,12 @@ void render(Backend &b)
         text_from = sent;
         menu_flat.clear();
         menu_text.clear();
-        if (!sa3ds_hud_bottom && vmu_on) {
-            bottom_menu(menu_flat, menu_text);
+        if (s_open || (!sa3ds_hud_bottom && vmu_on)) {
+            if (s_open) {
+                settings_menu(menu_flat, menu_text);
+            } else {
+                bottom_menu(menu_flat, menu_text);
+            }
             if (!font_made) {
                 menu_text.clear();
             }
@@ -3182,7 +3391,9 @@ void render(Backend &b)
             C3D_DrawArrays(GPU_TRIANGLES, (int)text_from, (int)(sent - text_from));
         }
         sa3ds_draw_step = 5;
-        draw_batches(b, under, 0.0F, false);
+        if (!s_open) {
+            draw_batches(b, under, 0.0F, false);
+        }
     }
     sa3ds_draw_step = 6;
     cmdbuf_peak = std::max(cmdbuf_peak, C3D_GetCmdBufUsage());
@@ -3306,6 +3517,7 @@ sa_result sa::backend_create(sa_engine &engine)
                 orbit.sensitivity = n < 25 ? 25 : n > 200 ? 200 : n;
             if (sscanf(line, "caminvertx %d", &n) == 1) orbit.sx = n ? -1 : 1;
             if (sscanf(line, "caminverty %d", &n) == 1) orbit.sy = n ? -1 : 1;
+            if (sscanf(line, "settingsopen %d", &n) == 1) settings_open.store(n != 0);
         }
         fclose(file);
     }
@@ -3439,15 +3651,58 @@ sa_result sa_input_sample(sa_engine *engine, uint32_t port, sa_pad *pad)
 
     hidScanInput();
     keys = hidKeysHeld();
+    u32 down = hidKeysDown();
     touchPosition touch = {};
     if (keys & KEY_TOUCH) hidTouchRead(&touch);
     uint64_t now = osGetTime();
+    if (down & KEY_SELECT) {
+        settings_open.store(!settings_open.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+        settings_rev.fetch_add(1, std::memory_order_relaxed);
+        sa3ds_bottom_dirty = 1;
+    }
+    const bool s_open_now = settings_open.load(std::memory_order_relaxed);
     cancelOrbit = false;
-    if (garden_now() || !orbit.active || now - orbit.lastFrame > 500) {
+    if (s_open_now) {
         orbit.clear();
-        if (garden_now() && (hidKeysDown() & KEY_TOUCH)) bottom_tap(touch.px, touch.py);
+        if (down & KEY_TOUCH) {
+            settings_tap(touch.px, touch.py);
+        }
+    } else if (!garden_now() && !sa3ds_hud_bottom && (down & KEY_TOUCH) &&
+               touch.px >= 234 && touch.py >= 214) {
+        orbit.clear();
+        settings_open.store(true, std::memory_order_relaxed);
+        settings_rev.fetch_add(1, std::memory_order_relaxed);
+        sa3ds_bottom_dirty = 1;
+    } else if (garden_now() || !orbit.active || now - orbit.lastFrame > 500) {
+        orbit.clear();
+        if (garden_now() && (down & KEY_TOUCH)) bottom_tap(touch.px, touch.py);
     } else {
-        orbit.sample(now, keys & KEY_TOUCH, touch.px, touch.py, keys & (KEY_L | KEY_ZL));
+        if (orbit.enabled) {
+            orbit.sample(now, keys & KEY_TOUCH, touch.px, touch.py, keys & (KEY_L | KEY_ZL));
+        } else {
+            orbit.down = orbit.drag = orbit.pending = orbit.pair = orbit.zooming = false;
+            orbit.consumeL = false;
+        }
+        /* New 3DS C-Stick (and Old 3DS Circle Pad Pro via IRRST) orbit & zoom */
+        circlePosition cstick = {};
+        hidCstickRead(&cstick);
+        constexpr int CSTICK_DEADZONE = 14;
+        int cx = cstick.dx > CSTICK_DEADZONE    ? cstick.dx - CSTICK_DEADZONE
+                 : cstick.dx < -CSTICK_DEADZONE ? cstick.dx + CSTICK_DEADZONE
+                                                : 0;
+        int cy = cstick.dy > CSTICK_DEADZONE    ? cstick.dy - CSTICK_DEADZONE
+                 : cstick.dy < -CSTICK_DEADZONE ? cstick.dy + CSTICK_DEADZONE
+                                                : 0;
+        if (cx != 0 || cy != 0) {
+            if ((keys & (KEY_L | KEY_ZL)) && abs(cy) > abs(cx)) {
+                orbit.zoom += (-cy * 8) / 128;
+                orbit.consumeL = true;
+            } else {
+                orbit.dx += (cx * 8) / 128;
+                orbit.dy += (-cy * 6) / 128;
+            }
+        }
         if (orbit.consumeL) keys &= ~(KEY_L | KEY_ZL);
         cancelOrbit = keys & (KEY_L | KEY_ZL | KEY_R | KEY_ZR);
     }

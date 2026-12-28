@@ -598,6 +598,11 @@ static void find_statics(void)
  * "stage N" and "act N" begin that act as the opening ends */
 static void read_settings(void)
 {
+    struct stat st, prev_st;
+    if (stat(ROOT "/settings.txt", &st) != 0 &&
+        stat(ROOT "/settings.txt.sa3ds-prev", &prev_st) == 0 && prev_st.st_size > 0) {
+        rename(ROOT "/settings.txt.sa3ds-prev", ROOT "/settings.txt");
+    }
     FILE *in = fopen(ROOT "/settings.txt", "r");
     char line[128], keys[96];
     int route = 0;
@@ -652,6 +657,10 @@ static void read_settings(void)
             extern int sa3ds_hud_bottom;
 
             sa3ds_hud_bottom = 1;
+        } else if (strncmp(line, "hud top", 7) == 0) {
+            extern int sa3ds_hud_bottom;
+
+            sa3ds_hud_bottom = 0;
         } else if (sscanf(line, "gardentab %d", &n) == 1) {
             extern void sa3ds_garden_tab(int tab);
 

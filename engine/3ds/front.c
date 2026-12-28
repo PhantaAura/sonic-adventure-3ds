@@ -572,7 +572,10 @@ void native_play_open(const char *disc, int recorded)
     if (sa_3ds_wide(engine)) {
         sa1_wide_on();
     }
-    if (sa3ds_fps == 60) {
+    /* Always enable the game's 60 Hz pace toggle unless running a scripted
+     * 30 Hz route; sa_present_mode() enforces sa3ds_fps (30 vs 60) live so
+     * the in-game Settings menu can switch frame cap without restarting. */
+    if (sa3ds_fps == 60 || !native_scripted) {
         sa1_fast_on();
     }
     next_vsync = svcGetSystemTick();
@@ -603,13 +606,11 @@ void native_play_open(const char *disc, int recorded)
     }
     native_rumble = rumble;
     /* the first pad's VMU, drawn on the bottom screen while the HUD stays
-     * on the top one (backend.cpp) */
+     * on the top one (backend.cpp gates drawing on !sa3ds_hud_bottom so HUD
+     * position can switch live from the in-game Settings menu) */
     {
-        extern int sa3ds_hud_bottom;
         extern void sa3ds_vmu_show(const uint8_t *bitmap);
 
-        if (!sa3ds_hud_bottom) {
-            native_vmu_show = sa3ds_vmu_show;
-        }
+        native_vmu_show = sa3ds_vmu_show;
     }
 }
