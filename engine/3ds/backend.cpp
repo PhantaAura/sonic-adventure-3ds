@@ -151,10 +151,10 @@ uint32_t most_corners = MOST_CORNERS_NEW;
  * "resident 1" turns it on. with it, an Old 3DS's frame places fewer corners
  * of its own */
 constexpr uint32_t RESIDENT_CORNERS_NEW = 1U << 17;
-/* 98304 of 28 bytes (2.625 MB): with VRAM-first static textures reclaiming
- * ~3.5 MB of linear memory, Old 3DS holds 50% more resident corners with
- * generous linear RAM headroom. */
-constexpr uint32_t RESIDENT_CORNERS_OLD = 98304U;
+/* 65536 of 28 bytes (1.75 MB): Emerald Coast peaks at ~19K resident span, so
+ * 65536 leaves 3.4x headroom while freeing 896 KB linear RAM so OLD_LINEAR can
+ * drop from 9 MB -> 7 MB (+2 MB main heap on Old 3DS). */
+constexpr uint32_t RESIDENT_CORNERS_OLD = 65536U;
 /* the frame's own corners still carry every blend, sprite and draw the
  * resident area can't: with resident lighting on, Emerald Coast's busiest
  * picture held 22194 with its blend list, and 16384 cut Sonic's face and the
@@ -3441,8 +3441,18 @@ uint32_t sa::backend_memory(const sa_engine_desc &desc)
     return sizeof(Backend *);
 }
 
+extern "C" void sa3ds_log_abort_note(const char *tag, uint32_t lr);
+
+static void sa3ds_oom_handler()
+{
+    sa3ds_log_abort_note("sa3ds: OOM operator new failed",
+                         (uint32_t)(uintptr_t)__builtin_return_address(0));
+    svcExitProcess();
+}
+
 sa_result sa::backend_create(sa_engine &engine)
 {
+    std::set_new_handler(sa3ds_oom_handler);
     Backend *b = new (std::nothrow) Backend;
 
     *static_cast<Backend **>(engine.backend) = b;

@@ -29,7 +29,8 @@ uint64_t sa3ds_ticks_capture[4];
 /* within the models': the state and the matrix, the part, the model's draw,
  * and shape_of */
 uint64_t sa3ds_ticks_model_parts[12];
-#define CAPTURE_TICK() sa3ds_profile_tick()
+extern int sa3ds_profile;
+#define CAPTURE_TICK() (sa3ds_profile ? sa3ds_profile_tick() : 0ULL)
 #endif
 
 /* what the records read of the game's task, in the host's layout */
@@ -706,7 +707,7 @@ void native_capture_mesh_snapshots(native_mesh_snapshot take)
  * OWN_SNAPSHOT_ROOM bytes. a memo the room can't take goes without one,
  * and hashes its model each draw */
 #ifdef SA_3DS
-#define OWN_SNAPSHOT_ROOM (512U * 1024U)
+#define OWN_SNAPSHOT_ROOM (768U * 1024U)
 #else
 #define OWN_SNAPSHOT_ROOM (1536U * 1024U)
 #endif
@@ -1662,6 +1663,10 @@ static uint32_t palettes_blocks;
 static size_t palettes_offsets;
 static uint32_t pal_step_seen = UINT32_MAX;
 static uint32_t pal_step_blocks;
+#ifdef SA_3DS
+static uint32_t pal_pic_seen = UINT32_MAX;
+static uint32_t pal_pic_blocks;
+#endif
 
 /* words_same of every other word, from a and b on: count words compared */
 static int halves_same(const uint32_t *a, const uint32_t *b, size_t count)
@@ -1721,12 +1726,14 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 #ifdef SA_3DS
     /* On 3DS only the 8 palettes' base colors (even words) are used; specular
      * offset words and SA_CAP_UNLIT_OFFSETS are never read by the 3DS backend
-     * or Scene. Palettes only change during task step(), never inside draw(). */
+     * or Scene. SA1 never mutates the same palette slot twice within one
+     * picture, so checking each slot once per picture avoids ~130 redundant
+     * 2 KB palette scans per frame when tasks draw inside step(). */
     (void)points;
     (void)specular;
     uint32_t halves = 1U << (2 * palette);
 
-    if (pal_step_seen == step_gen && (pal_step_blocks & halves) != 0) {
+    if (pal_pic_seen == picture_number && (pal_pic_blocks & halves) != 0) {
         return;
     }
     if (!halves_same((const uint32_t *)&palettes_words[from],
@@ -1735,11 +1742,11 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
         snap_palettes();
         halves = 0x3ffffU;
     }
-    if (pal_step_seen != step_gen) {
-        pal_step_seen = step_gen;
-        pal_step_blocks = 0;
+    if (pal_pic_seen != picture_number) {
+        pal_pic_seen = picture_number;
+        pal_pic_blocks = 0;
     }
-    pal_step_blocks |= halves;
+    pal_pic_blocks |= halves;
     return;
 #else
     const size_t unlit = SA_CAP_PALETTES_COUNT * PALETTE_WORDS;
@@ -2969,7 +2976,6 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
         uint32_t seed_id = (uint32_t)(seed - parts) + 1;
 
         if (seed->unique_model || part_heads[part_home(model)] == seed_id) {
-            memcpy(seed->world, world, 12 * sizeof world[0]);
             part_seen(seed_id - 1);
             return seed;
         }

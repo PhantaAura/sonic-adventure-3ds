@@ -181,9 +181,12 @@ static void draw_picture(const uint8_t *records, size_t bytes)
     native_fpu_game(game);
 }
 
+extern void sa3ds_catch_thread_faults(void);
+
 static void drawing_main(void *unused)
 {
     (void)unused;
+    sa3ds_catch_thread_faults();
     native_fpu_start();
     for (;;) {
         LightEvent_Wait(&due);

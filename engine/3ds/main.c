@@ -94,6 +94,8 @@ void native_report(const char *why)
     }
 }
 
+static volatile int clean_exit = 0;
+
 static void end_run(const char *why, int status) __attribute__((noreturn));
 void syBtExit(void) __attribute__((noreturn));
 
@@ -101,6 +103,7 @@ void syBtExit(void) __attribute__((noreturn));
  * goes back to the homebrew menu */
 static void end_run(const char *why, int status)
 {
+    clean_exit = 1;
     native_report(why);
     native_hook_run_end();
     if (native_play_close) {
@@ -551,6 +554,51 @@ static void catch_faults(void)
                       WRITE_DATA_TO_HANDLER_STACK);
 }
 
+void sa3ds_catch_thread_faults(void)
+{
+    static u8 draw_stack[FAULT_STACK_SIZE] __attribute__((aligned(8)));
+
+    threadOnException(fault, draw_stack + sizeof draw_stack,
+                      WRITE_DATA_TO_HANDLER_STACK);
+}
+
+/* Raw-POSIX zero-malloc diagnostic writer so OOM / abort / unexpected exits
+ * always leave an exact reason, caller LR, and heap stats in game.log. */
+void sa3ds_log_abort_note(const char *tag, uint32_t lr)
+{
+    int fd = log_file ? fileno(log_file) : -1;
+
+    if (fd < 0) {
+        return;
+    }
+    struct mallinfo m = mallinfo();
+    char line[128];
+    int p = 0;
+
+    fault_write_str(fd, tag ? tag : "sa3ds: abort");
+    memcpy(line + p, " lr=", 4); p += 4;
+    fault_hex(line + p, lr); p += 8;
+    memcpy(line + p, " heap=", 6); p += 6;
+    fault_hex(line + p, (uint32_t)m.uordblks); p += 8;
+    line[p++] = '/';
+    fault_hex(line + p, (uint32_t)m.arena); p += 8;
+    line[p++] = '/';
+    fault_hex(line + p, (uint32_t)envGetHeapSize()); p += 8;
+    memcpy(line + p, " linfree=", 9); p += 9;
+    fault_hex(line + p, (uint32_t)linearSpaceFree()); p += 8;
+    line[p++] = '\n';
+    (void)write(fd, line, (size_t)p);
+    fsync(fd);
+}
+
+static void on_unexpected_exit(void)
+{
+    if (!clean_exit) {
+        sa3ds_log_abort_note("sa3ds: unexpected exit",
+                             (uint32_t)(uintptr_t)__builtin_return_address(0));
+    }
+}
+
 /* a message on the bottom screen for a run that can't start, until START */
 /* set where the console gave the game too little memory to run, with the
  * memory its resource limit grants, and how much of it the image left */
@@ -736,6 +784,7 @@ int main(int argc, char **argv)
                (unsigned long)romfs,
                (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
     catch_faults();
+    atexit(on_unexpected_exit);
     native_log("sa3ds: fixed RAM %lu bytes, %08lx..%08lx and %08lx..%08lx",
                (unsigned long)((uintptr_t)__game_ram_low_end - (uintptr_t)__game_ram +
                                (uintptr_t)__game_ram_end - (uintptr_t)__game_ram_high_start),
@@ -830,8 +879,10 @@ u32 __ctru_linear_heap_size = 12U << 20;
 #define HEAP_KEPT (48U << 20)
 
 /* an Old 3DS's split of its 64 MB (__system_allocateHeaps) */
-/* 9 MB: the resident draws' corners take 3 MB of it (backend.cpp) */
-#define OLD_LINEAR (9U << 20)
+/* 7 MB: with VRAM-first static textures and 65536 resident corners (1.75 MB),
+ * 7 MB linear keeps ~0.9-1.0 MB free while reclaiming +2 MB straight to the
+ * Old 3DS main heap (25.27 MB -> 27.37 MB) to eliminate stage-load OOMs. */
+#define OLD_LINEAR (7U << 20)
 #define OLD_HEAP_LEAST (24U << 20)
 
 /* libctru's, which this takes the place of: the heap and the linear heap
